@@ -5,7 +5,7 @@
 #   cd ciopt-core/engine && make
 #
 # On Windows (from repo root):
-#   cd engine && mingw32-make
+#   cd ciopt-core/engine && mingw32-make
 
 CC := gcc
 
