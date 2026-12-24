@@ -1,4 +1,5 @@
 #include "vector.h"
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -26,13 +27,7 @@ void vector_free(Vector *v, void (*free_func)(void *))
 {
     if (!v) return;
 
-    if (free_func) {
-        for (size_t i = 0; i < v->size; i++) {
-            if (v->data[i])
-                free_func(v->data[i]);
-        }
-    }
-
+    vector_clear(v, free_func);
     free(v->data);
     free(v);
 }
@@ -42,7 +37,8 @@ int vector_push(Vector *v, const void *src)
     if (!v || !src) return -1;
 
     if (v->size >= v->capacity) {
-        size_t new_cap = v->capacity * 2;
+        size_t new_cap = v->capacity ? v->capacity * 2 : 8;
+        if (new_cap > SIZE_MAX / sizeof(void *)) return -1;
         void **new_data = (void **)realloc(v->data, new_cap * sizeof(void *));
         if (!new_data) return -1;
         v->data = new_data;
@@ -101,11 +97,11 @@ void vector_clear(Vector *v, void (*free_func)(void *))
 {
     if (!v) return;
 
-    if (free_func) {
-        for (size_t i = 0; i < v->size; i++) {
-            if (v->data[i])
-                free_func(v->data[i]);
-        }
+    /* vector_push allocated every element, so they are always released here */
+    for (size_t i = 0; i < v->size; i++) {
+        if (free_func && v->data[i]) free_func(v->data[i]);
+        else free(v->data[i]);
+        v->data[i] = NULL;
     }
 
     v->size = 0;
@@ -114,6 +110,7 @@ void vector_clear(Vector *v, void (*free_func)(void *))
 int vector_reserve(Vector *v, size_t capacity)
 {
     if (!v || capacity <= v->capacity) return 0;
+    if (capacity > SIZE_MAX / sizeof(void *)) return -1;
 
     void **new_data = (void **)realloc(v->data, capacity * sizeof(void *));
     if (!new_data) return -1;

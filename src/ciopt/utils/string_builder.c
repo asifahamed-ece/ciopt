@@ -1,4 +1,5 @@
 #include "string_builder.h"
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,8 +50,10 @@ static int _ensure_capacity(StringBuilder *sb, size_t needed)
         return 0;
 
     size_t new_cap = sb->capacity;
-    while (new_cap < needed)
+    while (new_cap < needed) {
+        if (new_cap > SIZE_MAX / 2) return -1;
         new_cap *= 2;
+    }
 
     char *new_buf = (char *)realloc(sb->buffer, new_cap);
     if (!new_buf) return -1;
@@ -97,15 +100,15 @@ int sb_vappendf(StringBuilder *sb, const char *fmt, va_list args)
     va_copy(args_copy, args);
 
     /* Try to format into the remaining space */
-    int avail = (int)(sb->capacity - sb->length);
-    int written = vsnprintf(sb->buffer + sb->length, (size_t)avail, fmt, args);
+    size_t avail = sb->capacity - sb->length;
+    int written = vsnprintf(sb->buffer + sb->length, avail, fmt, args);
 
     if (written < 0) {
         va_end(args_copy);
         return -1;
     }
 
-    if ((size_t)written >= (size_t)avail) {
+    if ((size_t)written >= avail) {
         /* Need more space */
         size_t needed = sb->length + (size_t)written + 1;
         if (_ensure_capacity(sb, needed) != 0) {

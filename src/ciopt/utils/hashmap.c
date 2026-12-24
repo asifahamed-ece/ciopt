@@ -102,58 +102,55 @@ int hashmap_put(HashMap *m, const char *key, void *value)
     }
 
     unsigned long idx = _hash(key, m->capacity);
+    HashMapEntry *slot = NULL;
 
-    /* Linear probing */
+    /* Linear probing. A removed entry can be reused, but only once the rest of
+     * the chain has been searched: the key may still exist further along. */
     for (size_t i = 0; i < m->capacity; i++) {
-        size_t probe = (idx + i) % m->capacity;
-
-        if (!m->entries[probe].occupied || m->entries[probe].tombstone) {
-            /* Empty slot — insert */
-            m->entries[probe].key = strdup(key);
-            if (!m->entries[probe].key) return -1;
-            m->entries[probe].value = value;
-            m->entries[probe].occupied = true;
-            m->entries[probe].tombstone = false;
-            m->count++;
-            return 0;
+        HashMapEntry *entry = &m->entries[(idx + i) % m->capacity];
+        if (!entry->occupied) {
+            if (!slot) slot = entry;
+            break;
         }
-
-        if (m->entries[probe].occupied &&
-            strcmp(m->entries[probe].key, key) == 0) {
-            /* Key exists — overwrite */
-            m->entries[probe].value = value;
+        if (entry->tombstone) {
+            if (!slot) slot = entry;
+        } else if (strcmp(entry->key, key) == 0) {
+            entry->value = value;
             return 0;
         }
     }
+    if (!slot) return -1;
 
-    return -1; /* Should not happen if capacity > 0 */
+    slot->key = strdup(key);
+    if (!slot->key) return -1;
+    slot->value = value;
+    slot->occupied = true;
+    slot->tombstone = false;
+    m->count++;
+    return 0;
+}
+
+static HashMapEntry *_find(const HashMap *m, const char *key)
+{
+    if (!m || !key) return NULL;
+    unsigned long idx = _hash(key, m->capacity);
+    for (size_t i = 0; i < m->capacity; i++) {
+        HashMapEntry *entry = &m->entries[(idx + i) % m->capacity];
+        if (!entry->occupied) return NULL;
+        if (!entry->tombstone && strcmp(entry->key, key) == 0) return entry;
+    }
+    return NULL;
 }
 
 void *hashmap_get(const HashMap *m, const char *key)
 {
-    if (!m || !key) return NULL;
-
-    unsigned long idx = _hash(key, m->capacity);
-
-    for (size_t i = 0; i < m->capacity; i++) {
-        size_t probe = (idx + i) % m->capacity;
-
-        if (!m->entries[probe].occupied)
-            return NULL; /* empty slot means key not present */
-
-        if (m->entries[probe].occupied &&
-            !m->entries[probe].tombstone &&
-            strcmp(m->entries[probe].key, key) == 0) {
-            return m->entries[probe].value;
-        }
-    }
-
-    return NULL;
+    HashMapEntry *entry = _find(m, key);
+    return entry ? entry->value : NULL;
 }
 
 bool hashmap_contains(const HashMap *m, const char *key)
 {
-    return hashmap_get(m, key) != NULL;
+    return _find(m, key) != NULL;
 }
 
 int hashmap_remove(HashMap *m, const char *key, void **value_out)
