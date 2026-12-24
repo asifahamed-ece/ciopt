@@ -18,7 +18,8 @@ vsc-extension-quickstart.md
 **/.vscode/**
 **/tests/**
 **/examples/**
-# Do NOT exclude:
-# - engine/ciopt or engine/ciopt.exe (the compiled binary!)
-# - engine/Makefile
-# - engine/build/**
+out/test/**
+scripts/**
+engine/Makefile
+engine/build/**
+# Keep engine/ciopt or engine/ciopt.exe: it is the compiled engine

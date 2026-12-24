@@ -3,7 +3,10 @@ build/
 *.o
 *.a
 *.so
-ciopt
+engine/ciopt
+engine/ciopt.exe
+node_modules/
+out/
 
 # --- VS Code Extension Ignores ---
 ciopt-core/node_modules/
