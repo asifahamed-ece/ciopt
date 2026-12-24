@@ -1,123 +1,59 @@
-<p align="center">
-  <img src="https://raw.githubusercontent.com/asifahamed-ece/ciopt/main/ciopt-core/images/CiOpt_Logo1.png" alt="CiOpt-Core Logo" width="180" />
-</p>
+# CiOpt-Core
 
-<p align="center">
-  <img src="https://img.shields.io/badge/version-0.1.0-blue" alt="Version" />
-  <img src="https://img.shields.io/badge/VS%20Code-Extension-007ACC?logo=visualstudiocode&logoColor=white" alt="VS Code Extension" />
-  <img src="https://img.shields.io/badge/Low%20Level-Coder%20❤️-1A1A2E?logo=c&logoColor=white" alt="Low Level Coder" />
-  <img src="https://img.shields.io/badge/11-00599C?logo=c" alt="C11" />
-  <img src="https://img.shields.io/badge/parser-Tree--sitter-blueviolet?logo=github" alt="Tree-sitter" />
-  <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT" />
-</p>
+**Find slow and unsafe C code without leaving VS Code.**
 
-<h1 align="center">CiOpt-Core</h1>
-<p align="center"><b>The C Code Complexity &amp; Optimization Companion for VS Code</b></p>
-<p align="center"><i>"Analyze. Detect. Accelerate."</i></p>
-<p align="center">Developed by <a href="https://github.com/asifahamed-ece">Asif Ahamed</a></p>
+CiOpt-Core shows the Big-O complexity of every function in a C file, along with costly or unsafe patterns and unreachable code. It reads your code without compiling or running it, and everything stays on your computer.
 
----
+![Report listing each function with its complexity and suggestions, most serious first](https://raw.githubusercontent.com/asifahamed-ece/ciopt/main/ciopt-core/images/CiOpt_Warn_Suggestion.png)
 
-**CiOpt-Core** shows the Big-O complexity of every function in a C file, along with costly or unsafe patterns and unreachable code. It runs the [CiOpt](https://github.com/asifahamed-ece/ciopt) engine, which reads your code **without compiling or running it**.
-
----
-
-## ✨ Features
-
-| Feature | Description |
-| --- | --- |
-| One-click analysis | Right-click a C file and choose **CiOpt-Core: Analyze This File** |
-| Big-O estimation | From `O(1)` to `O(n!)` for each function, with the reasons and a confidence value |
-| Patterns | `gets()`, `strcat` in loops, `strlen` in loop conditions, `realloc` on every pass |
-| Unreachable code | Statements after `return`, `break`, `goto`, `exit()` and endless loops |
-| Private | Everything runs on your computer |
-
----
-
-## How to Use
+## How to use
 
 1. Open a `.c` or `.h` file.
-2. **Right-click** in the editor and select **CiOpt-Core: Analyze This File**.
-3. The report opens beside your code, with the most serious functions first.
+2. Right-click in the editor and choose **CiOpt-Core: Analyze This File**.
+3. The report opens beside your code, with the most serious functions first. Open **Why** to see the reasons for a result.
 
 Unsaved changes are saved before the file is analyzed.
 
----
+![Right-click menu with CiOpt-Core: Analyze This File at the top](https://raw.githubusercontent.com/asifahamed-ece/ciopt/main/ciopt-core/images/Usage_Extension.png)
 
-## 📸 Extension Usage Preview
+## What it finds
 
-<p align="center">
-  <img src="https://raw.githubusercontent.com/asifahamed-ece/ciopt/main/ciopt-core/images/Usage_Extension.png" alt="Right-Click Anywhere on Ediotr to Use" width="85%" />
-</p>
+| | |
+|---|---|
+| **Complexity** | From `O(1)` to `O(n!)` for each function, with a confidence value. `Unknown` when it cannot be worked out |
+| **Slow patterns** | `strcat` in loops, `strlen` in loop conditions, `realloc` on every pass |
+| **Unsafe calls** | `gets()`, which can write past the end of a buffer |
+| **Recursion problems** | No path that ends it, or the same work done repeatedly |
+| **Unreachable code** | Statements after `return`, `break`, `continue`, `goto`, `exit()` and endless loops |
 
---- 
+## Good to know
 
-<p align="center"> 
-  <img src="https://raw.githubusercontent.com/asifahamed-ece/ciopt/main/ciopt-core/images/CiOpt_Warn_Suggestion.png" alt="CiOpt-Core VS Code UI Preview" width="85%" />
-</p>
+- Results are estimates. Functions in other files are assumed to be `O(1)`, and loops hidden in macros are not seen. See [all limits](https://github.com/asifahamed-ece/ciopt#limits).
+- C++ is not supported.
+- To check a whole folder, or to use CiOpt in CI, get the [command-line version](https://github.com/asifahamed-ece/ciopt).
 
----
+## Requirements
 
-## 🛠️ Requirements
+- VS Code **1.125.0** or newer
+- Linux (x64, ARM64), macOS (Intel, Apple Silicon) or Windows (x64). On other systems, build it from source
 
-- Visual Studio Code **1.125.0** or newer.
-- A package that contains the engine for your system. The extension tells you if it is missing; you can then [build it from source](#️-building-from-source).
+## Building from source
 
-C++ files are not supported.
-
----
-
-## 🏗️ Building from Source
-
-If you want to hack on the extension itself:
+You need Node.js, GNU Make and a C11 compiler.
 
 ```bash
 git clone https://github.com/asifahamed-ece/ciopt.git
 cd ciopt/ciopt-core
 npm ci
-
-# Build the bundled C engine first
-cd engine && make && cd ..
-
-# Launch the Extension Development Host
-# (open this folder in VS Code and press F5)
-
-# Run the tests
-npm test
-
-# Package a .vsix for the platform you are on (stops if the engine is missing)
-npm install -g @vscode/vsce
-vsce package --target linux-x64
+make -C engine      # build the engine first
+npm test            # run the tests in VS Code
+npx @vscode/vsce package --target linux-x64    # use your own platform
 ```
 
----
+To try your changes, open this folder in VS Code and press F5.
 
-## 🤝 Contributing
+## Help and license
 
-Contributions, issues, and feature requests are welcome. Open an issue or a pull request on the [main repository](https://github.com/asifahamed-ece/ciopt). Please read our [Code of Conduct](https://github.com/asifahamed-ece/ciopt/blob/main/CODE_OF_CONDUCT.md) before participating.
+Report problems and wrong results in [GitHub issues](https://github.com/asifahamed-ece/ciopt/issues). To contribute, see the [guide](https://github.com/asifahamed-ece/ciopt/blob/main/CONTRIBUTING.md).
 
----
-
-## 📄 License
-
-This project is licensed under the **MIT License** — see the [LICENSE](LICENSE) file for details.
-
----
-
-## 🌟 Acknowledgments
-
-- **[FiOpt](https://github.com/ahamedfaisal-dot/fiops)** by [Ahamed Faisal](https://github.com/ahamedfaisal-dot) — the original Python complexity analyzer that inspired CiOpt.
-- **[Tree-sitter](https://tree-sitter.github.io/)** — the parsing library that makes CiOpt possible.
-
----
-
-<p align="center">
-  <b>CiOpt-Core</b> — Stop shipping slow code.<br>
-  <sub>Built with ❤️ for the C developer community.</sub>
-</p>
-
-<p align="center">
-  <img src="https://img.shields.io/badge/C%20Standard-C11-blue?logo=c" alt="C11" />
-  <img src="https://img.shields.io/badge/Parser-Tree--sitter-orange?logo=github" alt="Tree-sitter" />
-  <img src="https://img.shields.io/badge/Made%20with-%E2%9D%A4-red" alt="Made with love" />
-</p>
+Developed by [Asif Ahamed](https://github.com/asifahamed-ece) and inspired by [FiOpt](https://github.com/ahamedfaisal-dot/fiops) by [Ahamed Faisal](https://github.com/ahamedfaisal-dot). Parsing by [Tree-sitter](https://tree-sitter.github.io/). [MIT license](https://github.com/asifahamed-ece/ciopt/blob/main/LICENSE).

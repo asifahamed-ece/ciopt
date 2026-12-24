@@ -1,41 +1,35 @@
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.2.0-blue" alt="Version" />
-  <a href="https://marketplace.visualstudio.com/items?itemName=asifahamed-ece.ciopt-core" target="_blank">
-    <img src="https://img.shields.io/badge/VS%20Code-Extension-007ACC?logo=visualstudiocode&logoColor=white" alt="VS Code Extension" />
-  </a>
-  <img src="https://img.shields.io/badge/Low%20Level-Coder%20❤️-1A1A2E?logo=c&logoColor=white" alt="Low Level Coder" />
-  <img src="https://img.shields.io/badge/11-00599C?logo=c" alt="C11" />
-  <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT" />
-  <img src="https://img.shields.io/badge/parser-Tree--sitter-blueviolet?logo=github" alt="Tree-sitter" />
-  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-0078D6" alt="Platform" />
+  <img src="src/CiOpt_Logo1.png" alt="CiOpt logo" width="120" />
+</p>
+
+<h1 align="center">CiOpt</h1>
+<p align="center"><b>Find slow and unsafe C code without running it</b></p>
+
+<p align="center">
+  <a href="https://github.com/asifahamed-ece/ciopt/actions/workflows/build.yml"><img src="https://github.com/asifahamed-ece/ciopt/actions/workflows/build.yml/badge.svg?branch=main" alt="Build status" /></a>
+  <img src="https://img.shields.io/badge/version-0.2.0-blue" alt="Version 0.2.0" />
+  <a href="https://marketplace.visualstudio.com/items?itemName=asifahamed-ece.ciopt-core"><img src="https://img.shields.io/badge/VS%20Code-Extension-007ACC" alt="VS Code extension" /></a>
+  <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-0078D6" alt="Linux, macOS and Windows" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license" /></a>
 </p>
 
 <p align="center">
-  <img src="src/CiOpt_Logo1.png" alt="CiOpt VSCode Extension Logo" width="120" />
+  <a href="#install">Install</a> ·
+  <a href="#what-ciopt-detects">What it detects</a> ·
+  <a href="#cli-reference">CLI</a> ·
+  <a href="#use-in-ci">CI</a> ·
+  <a href="#c-api">C API</a> ·
+  <a href="#limits">Limits</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-# CiOpt — C Code Complexity Analyzer
+CiOpt reads C source files and estimates the Big-O time complexity of every function. It also points out a few costly or unsafe patterns and unreachable code. It does not compile or run your code, so it needs no build setup or include paths.
 
-> *"Analyze. Detect. Accelerate."*
+Use it in the terminal, in VS Code, in CI, or from your own C program.
 
-**Developed by [Asif Ahamed](https://github.com/asifahamed-ece)**
+## Example
 
-CiOpt reads C source files and estimates the Big-O time complexity of every function. It also points out a few costly or unsafe patterns and unreachable code. It does not compile or run your code, and it needs no build setup or include paths.
-
-```
-Source code → Tree-sitter → syntax tree → analysis → report
-```
-
-## Quick Start
-
-```bash
-git clone https://github.com/asifahamed-ece/ciopt.git
-cd ciopt
-make
-./ciopt analyze examples/ -v
-```
-
-Given this file:
+Given this file, `log.c`:
 
 ```c
 #include <string.h>
@@ -58,22 +52,35 @@ void build_line(char *out, const char **words, int count)
         Suggestion: Keep a pointer to the end of the string and append there.
 ```
 
-## Table of Contents
+## Install
 
-- [What CiOpt Detects](#what-ciopt-detects)
-- [Requirements and Building](#requirements-and-building)
-- [CLI Reference](#cli-reference)
-- [Output Formats](#output-formats)
-- [VS Code Extension](#vs-code-extension)
-- [Use in CI](#use-in-ci)
-- [C API](#c-api)
-- [How It Works](#how-it-works)
-- [Limits](#limits)
-- [Running Tests](#running-tests)
-- [Contributing](#contributing)
-- [License](#license)
+### VS Code
 
----
+Search for **CiOpt-Core** in the Extensions panel, or [open it in the Marketplace](https://marketplace.visualstudio.com/items?itemName=asifahamed-ece.ciopt-core). Then right-click in a C file and choose **CiOpt-Core: Analyze This File**. See the [extension README](ciopt-core/README.md).
+
+<p align="center">
+  <img src="ciopt-core/images/CiOpt_Warn_Suggestion.png" alt="CiOpt report in VS Code with the most serious functions first" width="75%" />
+</p>
+
+### Command line
+
+You need Git, GNU Make and a C11 compiler (GCC, Clang or MinGW-w64). Everything else is included.
+
+```bash
+git clone https://github.com/asifahamed-ece/ciopt.git
+cd ciopt
+make
+./ciopt analyze examples/ -v
+```
+
+Or build with CMake 3.12 or newer:
+
+```bash
+cmake -B build-cmake -DCMAKE_BUILD_TYPE=Release
+cmake --build build-cmake
+```
+
+Every change is built and tested on Linux, macOS and Windows.
 
 ## What CiOpt Detects
 
@@ -106,34 +113,6 @@ CiOpt also warns about recursion with no path that ends it, and recursion that s
 
 Statements after `return`, `break`, `continue`, `goto`, `exit()` or a loop that never ends.
 
----
-
-## Requirements and Building
-
-- A C11 compiler: GCC, Clang or MinGW-w64
-- GNU Make, or CMake 3.12 and newer
-- Python 3, only to run the tests
-
-Tree-sitter is included in `vendor/`.
-
-```bash
-make                # build ./ciopt
-make test           # run all tests
-make debug          # build ./ciopt-debug with address and undefined-behaviour checks
-make test-debug     # run all tests with those checks
-```
-
-With CMake:
-
-```bash
-cmake -B build-cmake -DCMAKE_BUILD_TYPE=Release
-cmake --build build-cmake
-```
-
-Every change is built and tested on Linux, macOS and Windows (MinGW-w64).
-
----
-
 ## CLI Reference
 
 ```
@@ -161,14 +140,12 @@ ciopt --help
 
 A result of `Unknown` does not count as exceeding the threshold. Colours are only used in a terminal, and not when `NO_COLOR` is set.
 
----
-
 ## Output Formats
 
-**Terminal** is shown above. **HTML** is a single file you can open or share:
+**Terminal** is shown [above](#example). **HTML** is a single file you can open or share:
 
 <p align="center">
-  <img src="src/CiOpt_HTML_Report.png" alt="CiOpt Report Preview" width="75%" />
+  <img src="src/CiOpt_HTML_Report.png" alt="HTML report listing each function with its complexity" width="75%" />
 </p>
 
 **JSON** contains everything CiOpt found (shortened here):
@@ -201,18 +178,6 @@ A result of `Unknown` does not count as exceeding the threshold. Colours are onl
 }
 ```
 
----
-
-## VS Code Extension
-
-Search for **CiOpt-Core** in the Extensions panel, open a C file, right-click and choose **CiOpt-Core: Analyze This File**. See the [extension README](ciopt-core/README.md).
-
-<p align="center">
-  <img src="src/Usage_Extension.png" alt="Right-click in the editor to analyze a file" width="85%" />
-</p>
-
----
-
 ## Use in CI
 
 ```yaml
@@ -234,8 +199,6 @@ jobs:
 ```
 
 The step fails when CiOpt exits with 1 or 2.
-
----
 
 ## C API
 
@@ -269,18 +232,6 @@ int main(void)
 | `analysis_report_free(report)` | Free a report |
 | `config_create_default()`, `config_free(config)` | Create and free settings; see `src/ciopt/config.h` |
 
----
-
-## How It Works
-
-1. **Parse.** Tree-sitter turns the source into a syntax tree, which is converted to a smaller one (`parser/`).
-2. **Count loop passes.** Each loop is constant, logarithmic, linear or unknown, judged by how the variables in its condition change.
-3. **Add up costs from the inside out.** Statements in sequence cost as much as the most expensive one. A loop costs its passes times one pass. A call costs what the called function costs, taken from the same file or from a table of C library functions.
-4. **Solve recursion** from the number of calls on one path and from how the arguments shrink.
-5. **Look for patterns and unreachable code**, then write the report (`reporting/`).
-
-Steps 2 to 4 are in `analyzer/complexity_estimator.c`.
-
 ## Limits
 
 - Different sizes (`n`, `m`, a string's length) are all treated as `n`, and a cost with no class of its own is rounded up: `n^2 log n` is shown as `O(n^3)`.
@@ -291,78 +242,17 @@ Steps 2 to 4 are in `analyzer/complexity_estimator.c`.
 - Big-O says how cost grows, not how long code takes.
 - C++ is not supported.
 
----
-
-## Running Tests
-
-`make test` runs unit tests, command-line tests, and `tests/corpus/`: small C files that each state the right answer. To add a case, write a file starting with `// EXPECT function_name O(n) | reason`. Wrong answers that are accepted for now are listed in `tests/run_corpus.py`.
-
----
-
 ## Contributing
 
-We welcome contributions! Here's how you can help:
+Bug reports, wrong results and new detectors are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) explains how CiOpt works inside, how to build and test it, and how to add a test case. Please also read the [Code of Conduct](CODE_OF_CONDUCT.md). Changes in each version are in the [changelog](CHANGELOG.md).
 
-### Setting Up Your Development Environment
+## Credits
 
-```bash
-# Clone the repository
-git clone https://github.com/asifahamed-ece/ciopt.git
-cd ciopt
+Developed by [Asif Ahamed](https://github.com/asifahamed-ece).
 
-# Build in debug mode
-make debug
-
-# Run tests
-make test
-```
-
-### Areas We'd Love Help With
-
-- **New anti-pattern detectors** — Found a common C performance pitfall? Add a detector, with a small file in `tests/corpus/detectors/`
-- **Better complexity heuristics** — Improve our estimation algorithms
-- **More output formats** — Markdown, SARIF, IDE integrations
-- **Documentation** — Tutorials, examples, better error messages
-- **Bug fixes** — Found a false positive or missed pattern?
-
-### Coding Standards
-
-- Follow the existing code style (K&R with 4-space indentation)
-- Write tests for new features
-- Update documentation
-- Keep functions small and focused
-
-### Creating Pull Requests
-
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Commit your changes (`git commit -m 'Add amazing feature'`)
-4. Push to your branch (`git push origin feature/amazing-feature`)
-5. Open a Pull Request
-
-Please also review our [Code of Conduct](CODE_OF_CONDUCT.md).
-
----
+- [FiOpt](https://github.com/ahamedfaisal-dot/fiops) by [Ahamed Faisal](https://github.com/ahamedfaisal-dot), the Python complexity analyzer that inspired CiOpt
+- [Tree-sitter](https://tree-sitter.github.io/), the parser CiOpt is built on
 
 ## License
 
-[MIT](LICENSE) © 2026 Asif Ahamed. CiOpt includes Tree-sitter; see [third-party notices](THIRD_PARTY_NOTICES.txt).
-
----
-
-## Acknowledgments
-
-- **[FiOpt](https://github.com/ahamedfaisal-dot/fiops)** by [Ahamed Faisal](https://github.com/ahamedfaisal-dot) — The original Python complexity analyzer that inspired CiOpt
-- **[Tree-sitter](https://tree-sitter.github.io/)** — The incredible parsing library that makes CiOpt possible
-
----
-
-<p align="center">
-  <b>CiOpt</b> — The C companion to FiOpt. Stop shipping slow code.
-</p>
-
-<p align="center">
-  <img src="https://img.shields.io/badge/C%20Standard-C11-blue?logo=c" alt="C11" />
-  <img src="https://img.shields.io/badge/Parser-Tree--sitter-orange?logo=github" alt="Tree-sitter" />
-  <img src="https://img.shields.io/badge/Made%20with-%E2%9D%A4-red" alt="Made with love" />
-</p>
+[MIT](LICENSE) © 2026 Asif Ahamed. The licenses of included code are in the [third-party notices](THIRD_PARTY_NOTICES.txt).
