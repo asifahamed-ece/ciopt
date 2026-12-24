@@ -75,6 +75,10 @@ with tempfile.TemporaryDirectory() as tmp:
     bad = json.loads(run(write("bad.c", "int f(int n) { return n +; }\n"), "-f", "json").stdout)
     check("syntax errors are reported", len(bad["files"][0]["parse_errors"]) == 1)
 
+    named = run(write("caf\u00e9 \u0ba4\u0bae\u0bbf\u0bb4\u0bcd/n\u00e4me.c", LINEAR), "-f", "json")
+    check("non-English path", named.returncode == 0 and
+          json.loads(named.stdout.decode("utf-8"))["files"][0]["path"].endswith("n\u00e4me.c"), named.stderr[:200])
+
     if os.name == "posix":
         page = os.path.join(tmp, "page.html")
         run(write("html/<img src=x>.c", LINEAR), "-f", "html", "-o", page)
