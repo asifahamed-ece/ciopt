@@ -1,4 +1,5 @@
 #include "source_loader.h"
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,7 +33,13 @@ static bool _is_excluded(const char *dirname, const char *const *exclude_dirs, s
     return false;
 }
 
-static inline void _unused_is_excluded_silence(void) { (void)_is_excluded; }
+static int _count_lines(const char *content, size_t length)
+{
+    int lines = 1;
+    for (size_t i = 0; i < length; i++)
+        if (content[i] == '\n') lines++;
+    return lines;
+}
 
 SourceFile *source_load(const char *path)
 {
@@ -41,50 +48,34 @@ SourceFile *source_load(const char *path)
     FILE *fp = fopen(path, "rb");
     if (!fp) return NULL;
 
-    /* Get file size by seeking to end */
-    fseek(fp, 0, SEEK_END);
-    long file_size = ftell(fp);
-    rewind(fp);
-
-    /* On Windows, long is 32-bit, so ftell can overflow for files >2GB */
-#ifdef _WIN32
-    if (file_size < 0) {
-#else
-    if (file_size < 0 || (unsigned long)file_size > (size_t)-1) {
-#endif
-        fclose(fp);
-        return NULL;
+    /* Read until end of file rather than asking for the size first: size
+     * queries give nonsense for directories, pipes and /dev/stdin. */
+    size_t capacity = 8192, length = 0;
+    char *content = (char *)malloc(capacity);
+    while (content) {
+        length += fread(content + length, 1, capacity - length - 1, fp);
+        if (length < capacity - 1) break;           /* end of file or error */
+        char *grown = capacity <= SIZE_MAX / 2
+            ? (char *)realloc(content, capacity * 2) : NULL;
+        if (!grown) { free(content); content = NULL; break; }
+        content = grown;
+        capacity *= 2;
     }
-
-    SourceFile *sf = (SourceFile *)calloc(1, sizeof(SourceFile));
-    if (!sf) {
-        fclose(fp);
-        return NULL;
-    }
-
-    sf->path = strdup(path);
-    sf->content_len = (size_t)file_size;
-    sf->content = (char *)malloc(sf->content_len + 1);
-    if (!sf->content) {
-        free(sf->path);
-        free(sf);
-        fclose(fp);
-        return NULL;
-    }
-
-    size_t bytes_read = fread(sf->content, 1, sf->content_len, fp);
+    bool failed = !content || ferror(fp);
     fclose(fp);
 
-    sf->content[bytes_read] = '\0';
-    sf->content_len = bytes_read;
-
-    /* Count lines */
-    sf->line_count = 1;
-    for (size_t i = 0; i < sf->content_len; i++) {
-        if (sf->content[i] == '\n')
-            sf->line_count++;
+    SourceFile *sf = failed ? NULL : (SourceFile *)calloc(1, sizeof(SourceFile));
+    if (sf) sf->path = strdup(path);
+    if (!sf || !sf->path) {
+        free(sf);
+        free(content);
+        return NULL;
     }
 
+    content[length] = '\0';
+    sf->content = content;
+    sf->content_len = length;
+    sf->line_count = _count_lines(content, length);
     return sf;
 }
 
@@ -98,14 +89,11 @@ SourceFile *source_from_string(const char *content, const char *filename)
     sf->path = strdup(filename ? filename : "<string>");
     sf->content_len = strlen(content);
     sf->content = strdup(content);
-
-    /* Count lines */
-    sf->line_count = 1;
-    for (size_t i = 0; i < sf->content_len; i++) {
-        if (sf->content[i] == '\n')
-            sf->line_count++;
+    if (!sf->path || !sf->content) {
+        source_free(sf);
+        return NULL;
     }
-
+    sf->line_count = _count_lines(sf->content, sf->content_len);
     return sf;
 }
 
@@ -147,11 +135,123 @@ char *source_get_line(const SourceFile *sf, int lineno)
     return line;
 }
 
-/* Cross-platform file listing for directory scanning.
- * On Windows, uses FindFirstFile/FindNextFile.
- * On POSIX, uses opendir/readdir. */
+/*============================================================================
+ * Recursive directory scan: collect paths, sort them, then load the files.
+ *============================================================================*/
+
+typedef struct {
+    char **items;
+    size_t count;
+    size_t capacity;
+} PathList;
+
+static bool _path_list_add(PathList *list, char *path)
+{
+    if (list->count == list->capacity) {
+        size_t capacity = list->capacity ? list->capacity * 2 : 32;
+        char **items = (char **)realloc(list->items, capacity * sizeof(char *));
+        if (!items) return false;
+        list->items = items;
+        list->capacity = capacity;
+    }
+    list->items[list->count++] = path;
+    return true;
+}
+
+static char *_join_path(const char *dir, const char *name)
+{
+    size_t dir_len = strlen(dir), name_len = strlen(name);
+    bool has_separator = dir_len > 0 && dir[dir_len - 1] == '/';
+#ifdef _WIN32
+    has_separator = has_separator || (dir_len > 0 && dir[dir_len - 1] == '\\');
+    const char separator = '\\';
+#else
+    const char separator = '/';
+#endif
+    char *path = (char *)malloc(dir_len + name_len + 2);
+    if (!path) return NULL;
+    memcpy(path, dir, dir_len);
+    if (!has_separator) path[dir_len++] = separator;
+    memcpy(path + dir_len, name, name_len + 1);
+    return path;
+}
+
+typedef struct {
+    const char *const *extensions;
+    size_t ext_count;
+    const char *const *exclude_dirs;
+    size_t exclude_count;
+    PathList files;
+} Scan;
+
+static bool _scan(const char *dir_path, Scan *scan);
+
+/* Takes ownership of path. Linked directories are skipped by the callers, so
+ * a link that points back up the tree cannot cause endless recursion. */
+static void _scan_entry(Scan *scan, const char *name, char *path,
+                        bool is_dir, bool is_file)
+{
+    if (path && is_dir &&
+        !_is_excluded(name, scan->exclude_dirs, scan->exclude_count)) {
+        if (!_scan(path, scan))
+            fprintf(stderr, "Warning: Skipped unreadable directory %s\n", path);
+    } else if (path && is_file &&
+               _has_extension(name, scan->extensions, scan->ext_count) &&
+               _path_list_add(&scan->files, path)) {
+        return;                                     /* the list owns it now */
+    }
+    free(path);
+}
 
 #ifdef _WIN32
+
+static bool _scan(const char *dir_path, Scan *scan)
+{
+    char *pattern = _join_path(dir_path, "*");
+    if (!pattern) return false;
+    WIN32_FIND_DATAA entry;
+    HANDLE handle = FindFirstFileA(pattern, &entry);
+    free(pattern);
+    if (handle == INVALID_HANDLE_VALUE) return false;
+    do {
+        const char *name = entry.cFileName;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+        bool is_dir = (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        bool is_link = (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        _scan_entry(scan, name, _join_path(dir_path, name), is_dir && !is_link, !is_dir);
+    } while (FindNextFileA(handle, &entry));
+    FindClose(handle);
+    return true;
+}
+
+#else /* POSIX */
+
+static bool _scan(const char *dir_path, Scan *scan)
+{
+    DIR *dir = opendir(dir_path);
+    if (!dir) return false;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        const char *name = entry->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+        char *path = _join_path(dir_path, name);
+        struct stat link_info, info;
+        if (!path || lstat(path, &link_info) != 0 || stat(path, &info) != 0) {
+            free(path);
+            continue;
+        }
+        _scan_entry(scan, name, path, S_ISDIR(link_info.st_mode), S_ISREG(info.st_mode));
+    }
+    closedir(dir);
+    return true;
+}
+
+#endif
+
+static int _compare_paths(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
 
 SourceFile **source_scan_directory(const char *dir_path,
                                     const char *const *extensions,
@@ -159,116 +259,29 @@ SourceFile **source_scan_directory(const char *dir_path,
                                     const char *const *exclude_dirs,
                                     size_t exclude_count)
 {
-    (void)exclude_dirs;
-    (void)exclude_count;
-
     if (!dir_path) return NULL;
 
-    char search_path[1024];
-    snprintf(search_path, sizeof(search_path), "%s\\*", dir_path);
+    Scan scan = { extensions, ext_count, exclude_dirs, exclude_count, { NULL, 0, 0 } };
+    bool opened = _scan(dir_path, &scan);
 
-    WIN32_FIND_DATA ffd;
-    HANDLE hFind = FindFirstFile(search_path, &ffd);
-    if (hFind == INVALID_HANDLE_VALUE) return NULL;
+    /* Directory order differs between machines; sorted output does not. */
+    if (scan.files.count > 1)
+        qsort(scan.files.items, scan.files.count, sizeof(char *), _compare_paths);
 
-    /* First pass: count files */
-    size_t count = 0;
-    do {
-        if (!(ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-            if (_has_extension(ffd.cFileName, extensions, ext_count))
-                count++;
+    SourceFile **files = opened
+        ? (SourceFile **)calloc(scan.files.count + 1, sizeof(SourceFile *)) : NULL;
+    size_t loaded = 0;
+    for (size_t i = 0; i < scan.files.count; i++) {
+        if (files) {
+            SourceFile *sf = source_load(scan.files.items[i]);
+            if (sf) files[loaded++] = sf;
+            else fprintf(stderr, "Warning: Skipped unreadable file %s\n", scan.files.items[i]);
         }
-    } while (FindNextFile(hFind, &ffd) != 0);
-    FindClose(hFind);
-
-    /* Allocate array */
-    SourceFile **files = (SourceFile **)calloc(count + 1, sizeof(SourceFile *));
-    if (!files) return NULL;
-
-    /* Second pass: load files */
-    hFind = FindFirstFile(search_path, &ffd);
-    if (hFind == INVALID_HANDLE_VALUE) {
-        free(files);
-        return NULL;
+        free(scan.files.items[i]);
     }
-
-    size_t idx = 0;
-    do {
-        if (!(ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && idx < count) {
-            if (_has_extension(ffd.cFileName, extensions, ext_count)) {
-                size_t path_len = strlen(dir_path) + 1 + strlen(ffd.cFileName) + 1;
-                char *full_path = (char *)malloc(path_len);
-                if (full_path) {
-                    snprintf(full_path, path_len, "%s\\%s", dir_path, ffd.cFileName);
-                    files[idx] = source_load(full_path);
-                    free(full_path);
-                    if (files[idx])
-                        idx++;
-                }
-            }
-        }
-    } while (FindNextFile(hFind, &ffd) != 0);
-    FindClose(hFind);
-
-    files[idx] = NULL;
+    free(scan.files.items);
     return files;
 }
-
-#else /* POSIX */
-
-SourceFile **source_scan_directory(const char *dir_path,
-                                    const char *const *extensions,
-                                    size_t ext_count)
-{
-    if (!dir_path) return NULL;
-
-    size_t count = 0;
-    DIR *dir = opendir(dir_path);
-    if (!dir) return NULL;
-
-    struct dirent *entry;
-    struct stat st;
-
-    while ((entry = readdir(dir)) != NULL) {
-        char full_path[1024];
-        snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, entry->d_name);
-
-        if (stat(full_path, &st) == 0 && S_ISREG(st.st_mode)) {
-            if (_has_extension(entry->d_name, extensions, ext_count))
-                count++;
-        }
-    }
-    closedir(dir);
-
-    SourceFile **files = (SourceFile **)calloc(count + 1, sizeof(SourceFile *));
-    if (!files) return NULL;
-
-    dir = opendir(dir_path);
-    if (!dir) {
-        free(files);
-        return NULL;
-    }
-
-    size_t idx = 0;
-    while ((entry = readdir(dir)) != NULL && idx < count) {
-        char full_path[1024];
-        snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, entry->d_name);
-
-        if (stat(full_path, &st) == 0 && S_ISREG(st.st_mode)) {
-            if (_has_extension(entry->d_name, extensions, ext_count)) {
-                files[idx] = source_load(full_path);
-                if (files[idx])
-                    idx++;
-            }
-        }
-    }
-    closedir(dir);
-
-    files[idx] = NULL;
-    return files;
-}
-
-#endif
 
 void source_scan_free(SourceFile **files)
 {

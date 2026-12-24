@@ -32,17 +32,15 @@ void source_free(SourceFile *sf);
  * Caller must free the returned string. */
 char *source_get_line(const SourceFile *sf, int lineno);
 
-/* Scan a directory for C source files.
+/* Scan a directory tree for C source files, skipping excluded directory names
+ * and linked directories. Files are returned in sorted path order.
  * Returns a NULL-terminated array of SourceFile pointers.
  * Caller must free with source_scan_free(). */
 SourceFile **source_scan_directory(const char *dir_path,
                                     const char *const *extensions,
-                                    size_t ext_count
-#ifdef _WIN32
-                                    , const char *const *exclude_dirs,
-                                    size_t exclude_count
-#endif
-                                    );
+                                    size_t ext_count,
+                                    const char *const *exclude_dirs,
+                                    size_t exclude_count);
 
 /* Free a scanned array of SourceFile pointers. */
 void source_scan_free(SourceFile **files);
