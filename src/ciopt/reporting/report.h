@@ -78,6 +78,9 @@ int file_report_add_error(FileReport *fr, const char *error);
 /* Compute severity for a function report */
 Severity determine_severity(FunctionReport *func, AnalysisConfig *config);
 
+/* True if any function is strictly worse than threshold, or is critical. */
+bool analysis_exceeds_threshold(const AnalysisReport *ar, ComplexityClass threshold);
+
 /* Get worst complexity across all files */
 ComplexityClass analysis_worst_complexity(AnalysisReport *ar);
 

@@ -12,6 +12,8 @@ extern "C" {
  * Configuration types and enums for CiOpt analysis.
  *============================================================================*/
 
+#define CIOPT_VERSION "0.2.0"
+
 /* Severity levels for analysis findings */
 typedef enum {
     SEVERITY_INFO = 0,
@@ -48,6 +50,9 @@ int complexity_class_rank(ComplexityClass c);
 
 /* Compare two complexity classes */
 int complexity_class_compare(ComplexityClass a, ComplexityClass b);
+
+/* Parse "O(n^2)" style text. Returns false if the text is not a known class. */
+bool complexity_class_parse(const char *text, ComplexityClass *out);
 
 /* Analysis configuration */
 typedef struct {

@@ -23,7 +23,7 @@ void function_report_free(FunctionReport *fr)
     if (fr->complexity) complexity_result_free(fr->complexity);
     if (fr->patterns) pattern_analysis_free(fr->patterns);
     if (fr->data_structure) ds_analysis_free(fr->data_structure);
-    // if (fr->dead_code) dead_code_analysis_free(fr->dead_code);
+    if (fr->dead_code) dead_code_analysis_free(fr->dead_code);
     free(fr);
 }
 
@@ -60,7 +60,7 @@ AnalysisReport *analysis_report_create(void)
     char ts[64];
     strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S", tm_info);
     ar->timestamp = strdup(ts);
-    ar->ciopt_version = strdup("0.1.0");
+    ar->ciopt_version = strdup(CIOPT_VERSION);
     ar->analysis_duration_ms = 0.0;
     return ar;
 }
@@ -119,24 +119,45 @@ int file_report_add_error(FileReport *fr, const char *error)
 
 Severity determine_severity(FunctionReport *func, AnalysisConfig *config)
 {
-    if (!func || !func->complexity) return SEVERITY_INFO;
+    if (!func || !func->complexity || !config) return SEVERITY_INFO;
 
+    /* Every source of severity is considered and the highest one wins, so a
+     * complexity warning can never hide a critical anti-pattern. */
+    Severity severity = SEVERITY_INFO;
     ComplexityClass c = func->complexity->estimated_complexity;
 
-    if (complexity_class_compare(c, config->complexity_critical_threshold) >= 0)
-        return SEVERITY_CRITICAL;
-    if (complexity_class_compare(c, config->complexity_warning_threshold) >= 0)
-        return SEVERITY_WARNING;
-
-    if (func->patterns) {
-        if (func->patterns->critical_count > 0) return SEVERITY_CRITICAL;
-        if (func->patterns->warning_count > 0) return SEVERITY_WARNING;
+    if (c != COMPLEXITY_UNKNOWN) {
+        if (complexity_class_compare(c, config->complexity_critical_threshold) >= 0)
+            severity = SEVERITY_CRITICAL;
+        else if (complexity_class_compare(c, config->complexity_warning_threshold) >= 0)
+            severity = SEVERITY_WARNING;
     }
 
-    if (func->complexity->warnings_count > 0)
-        return SEVERITY_WARNING;
+    if (func->patterns && func->patterns->critical_count > 0)
+        severity = SEVERITY_CRITICAL;
 
-    return SEVERITY_INFO;
+    if (severity < SEVERITY_WARNING &&
+        ((func->patterns && func->patterns->warning_count > 0) ||
+         func->complexity->warnings_count > 0))
+        severity = SEVERITY_WARNING;
+
+    return severity;
+}
+
+bool analysis_exceeds_threshold(const AnalysisReport *ar, ComplexityClass threshold)
+{
+    if (!ar) return false;
+    for (size_t f = 0; f < ar->files_count; f++) {
+        for (size_t i = 0; i < ar->files[f]->functions_count; i++) {
+            const FunctionReport *func = ar->files[f]->functions[i];
+            if (func->severity == SEVERITY_CRITICAL) return true;
+            if (func->complexity &&
+                func->complexity->estimated_complexity != COMPLEXITY_UNKNOWN &&
+                complexity_class_compare(func->complexity->estimated_complexity, threshold) > 0)
+                return true;
+        }
+    }
+    return false;
 }
 
 ComplexityClass analysis_worst_complexity(AnalysisReport *ar)

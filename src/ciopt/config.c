@@ -45,6 +45,34 @@ int complexity_class_compare(ComplexityClass a, ComplexityClass b)
     return 0;
 }
 
+bool complexity_class_parse(const char *text, ComplexityClass *out)
+{
+    static const struct { const char *text; ComplexityClass value; } names[] = {
+        { "O(1)", COMPLEXITY_O_1 },
+        { "O(log n)", COMPLEXITY_O_LOG_N },
+        { "O(n)", COMPLEXITY_O_N },
+        { "O(n log n)", COMPLEXITY_O_N_LOG_N },
+        { "O(n^2)", COMPLEXITY_O_N_SQUARED },
+        { "O(n\xc2\xb2)", COMPLEXITY_O_N_SQUARED },   /* superscript two */
+        { "O(n^3)", COMPLEXITY_O_N_CUBED },
+        { "O(n\xc2\xb3)", COMPLEXITY_O_N_CUBED },     /* superscript three */
+        { "O(n\xb2)", COMPLEXITY_O_N_SQUARED },       /* the same on Windows, */
+        { "O(n\xb3)", COMPLEXITY_O_N_CUBED },         /* where arguments are not UTF-8 */
+        { "O(n^k)", COMPLEXITY_O_N_K },
+        { "O(2^n)", COMPLEXITY_O_2_N },
+        { "O(2\xe2\x81\xbf)", COMPLEXITY_O_2_N },    /* superscript n */
+        { "O(n!)", COMPLEXITY_O_N_FACTORIAL },
+    };
+    if (!text || !out) return false;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcmp(text, names[i].text) == 0) {
+            *out = names[i].value;
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Default excluded directories */
 static const char *DEFAULT_EXCLUDE_DIRS[] = {
     "__pycache__", ".git", ".venv", "venv", "node_modules",

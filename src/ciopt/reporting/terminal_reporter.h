@@ -9,7 +9,7 @@ extern "C" {
 
 /* Render analysis report to terminal with ANSI colors.
  * If output_path is non-NULL, writes to file instead of stdout. */
-void render_terminal(AnalysisReport *report, bool verbose, const char *output_path);
+bool render_terminal(AnalysisReport *report, bool verbose, const char *output_path);
 
 #ifdef __cplusplus
 }

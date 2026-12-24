@@ -4,6 +4,21 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Write text with the characters that are special in HTML escaped. */
+static void _put_escaped(FILE *fp, const char *text)
+{
+    for (const char *p = text ? text : ""; *p; p++) {
+        switch (*p) {
+            case '&':  fputs("&amp;", fp); break;
+            case '<':  fputs("&lt;", fp); break;
+            case '>':  fputs("&gt;", fp); break;
+            case '"':  fputs("&quot;", fp); break;
+            case '\'': fputs("&#39;", fp); break;
+            default:   fputc(*p, fp); break;
+        }
+    }
+}
+
 const char *save_html_report(AnalysisReport *report, const char *output_path)
 {
     if (!report || !output_path) return NULL;
@@ -75,8 +90,14 @@ const char *save_html_report(AnalysisReport *report, const char *output_path)
     for (size_t f = 0; f < report->files_count; f++) {
         FileReport *fr = report->files[f];
         fprintf(fp, "<div class=\"file-section\">\n");
-        fprintf(fp, "<div class=\"file-header\">%s (%d lines)</div>\n",
-                fr->filepath, fr->line_count);
+        fprintf(fp, "<div class=\"file-header\">");
+        _put_escaped(fp, fr->filepath);
+        fprintf(fp, " (%d lines)</div>\n", fr->line_count);
+        for (size_t e = 0; e < fr->parse_errors_count; e++) {
+            fprintf(fp, "<div class=\"issue\">⚠ ");
+            _put_escaped(fp, fr->parse_errors[e]);
+            fprintf(fp, "</div>\n");
+        }
 
         for (size_t i = 0; i < fr->functions_count; i++) {
             FunctionReport *func = fr->functions[i];
@@ -92,7 +113,9 @@ const char *save_html_report(AnalysisReport *report, const char *output_path)
             else if (rank >= 2) cpx_class = "complexity-mid";
 
             fprintf(fp, "<div class=\"function %s\">\n", sev_class);
-            fprintf(fp, "  <span class=\"func-name\">%s</span>", func->name);
+            fprintf(fp, "  <span class=\"func-name\">");
+            _put_escaped(fp, func->name);
+            fprintf(fp, "</span>");
             fprintf(fp, "  <span class=\"complexity %s\">%s</span>\n",
                     cpx_class, complexity_class_to_string(cc));
             fprintf(fp, "  <span style=\"font-size:12px;color:#666;\">");
@@ -105,9 +128,13 @@ const char *save_html_report(AnalysisReport *report, const char *output_path)
                 for (size_t p = 0; p < func->patterns->count; p++) {
                     AntiPattern *ap = &func->patterns->anti_patterns[p];
                     fprintf(fp, "    <div class=\"issue\">");
-                    fprintf(fp, "<strong>⚠ %s</strong> (L%d): %s<br>",
-                            ap->name, ap->lineno, ap->description);
-                    fprintf(fp, "    <span class=\"suggestion\">💡 %s</span>", ap->suggestion);
+                    fprintf(fp, "<strong>⚠ ");
+                    _put_escaped(fp, ap->name);
+                    fprintf(fp, "</strong> (L%d): ", ap->lineno);
+                    _put_escaped(fp, ap->description);
+                    fprintf(fp, "<br>    <span class=\"suggestion\">💡 ");
+                    _put_escaped(fp, ap->suggestion);
+                    fprintf(fp, "</span>");
                     fprintf(fp, "</div>\n");
                 }
                 fprintf(fp, "  </div>\n");
@@ -116,9 +143,19 @@ const char *save_html_report(AnalysisReport *report, const char *output_path)
             /* Warnings from complexity */
             if (func->complexity && func->complexity->warnings_count > 0) {
                 for (size_t w = 0; w < func->complexity->warnings_count; w++) {
-                    fprintf(fp, "  <div class=\"issue\">⚠ %s</div>\n",
-                            func->complexity->warnings[w]);
+                    fprintf(fp, "  <div class=\"issue\">⚠ ");
+                    _put_escaped(fp, func->complexity->warnings[w]);
+                    fprintf(fp, "</div>\n");
                 }
+            }
+
+            for (size_t d = 0; func->dead_code && d < func->dead_code->count; d++) {
+                const DeadCodeItem *dc = &func->dead_code->items[d];
+                fprintf(fp, "  <div class=\"issue\"><strong>");
+                _put_escaped(fp, dc->kind);
+                fprintf(fp, "</strong> (L%d): ", dc->lineno);
+                _put_escaped(fp, dc->description);
+                fprintf(fp, "</div>\n");
             }
 
             fprintf(fp, "</div>\n");
@@ -131,6 +168,7 @@ const char *save_html_report(AnalysisReport *report, const char *output_path)
     fprintf(fp, "<footer>CiOpt v%s — Developed by Asif Ahamed</footer>\n", report->ciopt_version);
     fprintf(fp, "</div>\n</body>\n</html>\n");
 
-    fclose(fp);
-    return result;
+    bool ok = !ferror(fp);
+    if (fclose(fp) != 0) ok = false;
+    return ok ? result : NULL;
 }
