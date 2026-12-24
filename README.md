@@ -346,7 +346,7 @@ Please also review our [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## License
 
-[MIT](LICENSE) © 2026 Asif Ahamed
+[MIT](LICENSE) © 2026 Asif Ahamed. CiOpt includes Tree-sitter; see [third-party notices](THIRD_PARTY_NOTICES.txt).
 
 ---
 

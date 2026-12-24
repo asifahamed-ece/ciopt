@@ -5,6 +5,7 @@ build/
 *.so
 engine/ciopt
 engine/ciopt.exe
+THIRD_PARTY_NOTICES.txt
 node_modules/
 out/
 

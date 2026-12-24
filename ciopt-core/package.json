@@ -42,7 +42,7 @@
     }
   },
   "scripts": {
-    "vscode:prepublish": "node scripts/check-engine.js && npm run compile",
+    "vscode:prepublish": "node scripts/prepare-package.js && npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "pretest": "npm run compile && npm run lint",
