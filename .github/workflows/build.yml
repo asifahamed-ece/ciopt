@@ -44,13 +44,16 @@ jobs:
           cmake --build build-cmake --parallel 4
       - name: Test the engine
         run: ctest --test-dir build-cmake --output-on-failure
-      - name: Test the extension
+      - name: Test the extension in VS Code
         working-directory: ciopt-core
         run: |
+          cp ../build-cmake/ciopt${{ matrix.exe }} engine/
           npm ci
           if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a npm test; else npm test; fi
-        # VS Code publishes no test build for every platform; Linux x64 is enough
-        if: matrix.target == 'linux-x64'
+        env:
+          REQUIRE_ENGINE: "1"
+        # One run for each operating system
+        if: contains(fromJSON('["linux-x64", "win32-x64", "darwin-arm64"]'), matrix.target)
       - name: Package
         run: |
           mkdir dist
@@ -83,5 +86,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           awk '/^## /{n++} n==1 && !/^## /' CHANGELOG.md > notes.md
+          cp LICENSE THIRD_PARTY_NOTICES.txt dist/
           (cd dist && sha256sum * > SHA256SUMS)
           gh release create "$GITHUB_REF_NAME" dist/* --draft --title "CiOpt ${GITHUB_REF_NAME#v}" --notes-file notes.md
