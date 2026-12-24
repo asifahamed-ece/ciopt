@@ -10,180 +10,28 @@
 #include <string.h>
 #include <time.h>
 
-/* Collect function names from AST for recursion analysis */
-static void _collect_func_names(CioptNode *node, char ***names, size_t *count, size_t *cap)
-{
-    if (!node) return;
-
-    if (node->type == CIOPT_NODE_FUNCTION_DEF && node->data.func_def.name) {
-        if (*count >= *cap) {
-            *cap = *cap ? *cap * 2 : 16;
-            char **new_n = (char **)realloc(*names, *cap * sizeof(char *));
-            if (!new_n) return;
-            *names = new_n;
-        }
-        (*names)[*count] = strdup(node->data.func_def.name);
-        (*count)++;
-    }
-
-    /* Recurse */
-    switch (node->type) {
-        case CIOPT_NODE_PROGRAM:
-        case CIOPT_NODE_BLOCK:
-            for (size_t i = 0; i < node->data.block.stmts.count; i++)
-                _collect_func_names(node->data.block.stmts.nodes[i], names, count, cap);
-            break;
-        case CIOPT_NODE_FUNCTION_DEF:
-            if (node->data.func_def.body)
-                _collect_func_names(node->data.func_def.body, names, count, cap);
-            break;
-        default:
-            break;
-    }
-}
-
-/* =========================================================================
- * Pass 2: Call Graph Composition (Master Theorem)
- * ========================================================================= */
-
-/* Helper 1: Find the AST node of a function by name */
-static CioptNode *_find_function_ast(CioptNode *ast_root, const char *name) {
-    if (!ast_root || !name) return NULL;
-    if (ast_root->type == CIOPT_NODE_PROGRAM || ast_root->type == CIOPT_NODE_BLOCK) {
-        for (size_t i = 0; i < ast_root->data.block.stmts.count; i++) {
-            CioptNode *stmt = ast_root->data.block.stmts.nodes[i];
-            if (stmt && stmt->type == CIOPT_NODE_FUNCTION_DEF && stmt->data.func_def.name) {
-                if (strcmp(stmt->data.func_def.name, name) == 0) {
-                    return stmt;
-                }
-            }
-        }
-    }
-    return NULL;
-}
-
-/* Helper 2: Traverse body to find max complexity of user-defined helper calls */
-static void _find_max_helper_complexity(CioptNode *node, FileReport *fr, ComplexityClass *max_c) {
-    if (!node) return;
-    
-    /* Check if this is a function call */
-    if (node->type == CIOPT_NODE_CALL && node->data.call.name) {
-        for (size_t i = 0; i < fr->functions_count; i++) {
-            FunctionReport *helper = fr->functions[i];
-            /* If the call matches a user-defined function in this file */
-            if (helper->name && strcmp(helper->name, node->data.call.name) == 0 && helper->complexity) {
-                ComplexityClass c = helper->complexity->estimated_complexity;
-                if (complexity_class_rank(c) > complexity_class_rank(*max_c)) {
-                    *max_c = c;
-                }
-                break;
-            }
-        }
-    }
-    
-    /* Recurse into AST children */
-    switch (node->type) {
-        case CIOPT_NODE_BLOCK:
-        case CIOPT_NODE_PROGRAM:
-            for (size_t i = 0; i < node->data.block.stmts.count; i++)
-                _find_max_helper_complexity(node->data.block.stmts.nodes[i], fr, max_c);
-            break;
-        case CIOPT_NODE_IF:
-            if (node->data.if_stmt.then_body)
-                _find_max_helper_complexity(node->data.if_stmt.then_body, fr, max_c);
-            if (node->data.if_stmt.else_body)
-                _find_max_helper_complexity(node->data.if_stmt.else_body, fr, max_c);
-            break;
-        case CIOPT_NODE_FOR:
-            if (node->data.for_loop.body) 
-                _find_max_helper_complexity(node->data.for_loop.body, fr, max_c);
-            break;
-        case CIOPT_NODE_WHILE:
-        case CIOPT_NODE_DO_WHILE:
-            if (node->data.loop.body)
-                _find_max_helper_complexity(node->data.loop.body, fr, max_c);
-            break;
-        case CIOPT_NODE_CALL:
-            for (size_t i = 0; i < node->data.call.args.count; i++)
-                _find_max_helper_complexity(node->data.call.args.nodes[i], fr, max_c);
-            break;
-        default:
-            break;
-    }
-}
-
-/* Helper 3: Pass 2 - Resolve Call Graph using Master Theorem logic */
-static void _resolve_call_graph(FileReport *fr, CioptNode *ast_root) {
-    for (size_t i = 0; i < fr->functions_count; i++) {
-        FunctionReport *func = fr->functions[i];
-        
-        /* Only apply Master Theorem to recursive functions */
-        if (!func->complexity || !func->complexity->recursion_info || 
-            !func->complexity->recursion_info->is_recursive) {
-            continue;
-        }
-        
-        CioptNode *func_ast = _find_function_ast(ast_root, func->name);
-        if (!func_ast || !func_ast->data.func_def.body) continue;
-        
-        /* Find the heaviest helper function called inside this recursive function */
-        ComplexityClass max_helper_c = COMPLEXITY_O_1;
-        _find_max_helper_complexity(func_ast->data.func_def.body, fr, &max_helper_c);
-        
-        /* Master Theorem: Tree Depth * Work per Node Level */
-        if (max_helper_c != COMPLEXITY_O_1) {
-            ComplexityClass current = func->complexity->estimated_complexity;
-            
-            /* Use your existing polynomial math: e.g., O(log n) * O(n) = O(n log n) */
-            ComplexityClass new_c = combine_complexities(current, max_helper_c, "multiply");
-            
-            if (complexity_class_rank(new_c) > complexity_class_rank(current)) {
-                func->complexity->estimated_complexity = new_c;
-                
-                char desc[256];
-                snprintf(desc, sizeof(desc), 
-                         "Master Theorem applied: %s recursion depth * %s helper work = %s",
-                         complexity_class_to_string(current),
-                         complexity_class_to_string(max_helper_c),
-                         complexity_class_to_string(new_c));
-                         
-                complexity_result_add_explanation(func->complexity, "call_graph", new_c, 
-                                                  func->lineno, desc, "");
-            }
-        }
-    }
-}
-
-/* Analyze a function AST node and produce a FunctionReport */
+/* Run the per-function detectors. Takes ownership of complexity. */
 static FunctionReport *_analyze_function(CioptNode *func_node,
-                                           AnalysisConfig *config,
-                                           const char *const *all_func_names,
-                                           size_t func_count)
+                                         ComplexityResult *complexity,
+                                         AnalysisConfig *config)
 {
-    if (!func_node || func_node->type != CIOPT_NODE_FUNCTION_DEF) return NULL;
-
     FunctionReport *fr = function_report_create(
         func_node->data.func_def.name,
         func_node->lineno,
         func_node->end_lineno);
-    if (!fr) return NULL;
+    if (!fr) {
+        complexity_result_free(complexity);
+        return NULL;
+    }
 
-    /* Complexity estimation */
-    fr->complexity = estimate_complexity(func_node, all_func_names, func_count);
-
-    /* Anti-pattern detection */
+    fr->complexity = complexity;
     if (config->detect_anti_patterns)
         fr->patterns = detect_patterns(func_node);
-
-    /* Data structure analysis */
     if (config->detect_data_structure_issues)
         fr->data_structure = detect_data_structure_issues(func_node);
-    
-    /* Dead code detection */
     if (config->detect_dead_code)
         fr->dead_code = detect_dead_code(func_node);
 
-    /* Severity */
     fr->severity = determine_severity(fr, config);
     return fr;
 }
@@ -196,77 +44,94 @@ static FileReport *_analyze_file(SourceFile *sf, AnalysisConfig *config)
     FileReport *fr = file_report_create(sf->path, sf->line_count);
     if (!fr) return NULL;
 
-    /* Parse with Tree-sitter */
-    CioptNode *ast = ts_parse_c(sf->content, sf->path);
+    if (memchr(sf->content, '\0', sf->content_len))
+        file_report_add_error(fr, "File contains NUL bytes; it may be binary or UTF-16");
+
+    TsParseInfo info;
+    CioptNode *ast = ts_parse_c_buffer(sf->content, sf->content_len, &info);
     if (!ast) {
         file_report_add_error(fr, "Failed to parse file with Tree-sitter");
         return fr;
     }
-
-    /* Collect all function names for recursion analysis */
-    char **all_func_names = NULL;
-    size_t func_count = 0, func_cap = 0;
-    _collect_func_names(ast, &all_func_names, &func_count, &func_cap);
-    all_func_names = (char **)realloc(all_func_names, (func_count + 1) * sizeof(char *));
-    if (all_func_names) all_func_names[func_count] = NULL;
-
-    /* Walk top-level statements looking for function definitions */
-    for (size_t i = 0; i < ast->data.block.stmts.count; i++) {
-        CioptNode *stmt = ast->data.block.stmts.nodes[i];
-        if (stmt->type == CIOPT_NODE_FUNCTION_DEF) {
-            FunctionReport *func_report = _analyze_function(
-                stmt, config,
-                (const char *const *)all_func_names, func_count);
-            if (func_report)
-                file_report_add_function(fr, func_report);
-        }
+    char message[128];
+    if (info.first_error_line) {
+        snprintf(message, sizeof(message),
+                 "Line %d: syntax not understood; results may be incomplete", info.first_error_line);
+        file_report_add_error(fr, message);
+    }
+    if (info.too_deep_line) {
+        snprintf(message, sizeof(message),
+                 "Line %d: code nested too deeply was skipped", info.too_deep_line);
+        file_report_add_error(fr, message);
     }
 
-    /* Cleanup */
-    for (size_t i = 0; i < func_count; i++)
-        free(all_func_names[i]);
-    free(all_func_names);
-
-    _resolve_call_graph(fr, ast);
+    /* Costs depend on the other functions in the file, so they come first */
+    size_t count = 0, next = 0;
+    ComplexityResult **results = estimate_program_complexity(ast, &count);
+    if (!results) file_report_add_error(fr, "Out of memory during analysis");
+    for (size_t i = 0; next < count && i < ast->data.block.stmts.count; i++) {
+        CioptNode *stmt = ast->data.block.stmts.nodes[i];
+        if (stmt->type != CIOPT_NODE_FUNCTION_DEF) continue;
+        FunctionReport *func_report = _analyze_function(stmt, results[next++], config);
+        if (func_report && file_report_add_function(fr, func_report) != 0)
+            function_report_free(func_report);
+    }
+    free(results);
 
     ciopt_node_free(ast);
     return fr;
 }
 
+static double _now_ms(void)
+{
+    struct timespec ts;
+    if (timespec_get(&ts, TIME_UTC) != TIME_UTC) return 0.0;
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+static void _add_source(AnalysisReport *report, SourceFile *sf, AnalysisConfig *config)
+{
+    FileReport *fr = _analyze_file(sf, config);
+    if (fr && analysis_report_add_file(report, fr) != 0)
+        file_report_free(fr);
+}
+
 AnalysisReport *ciopt_analyze(const char *path, AnalysisConfig *config)
 {
     if (!path) return NULL;
-    if (!config) config = config_create_default();
 
-    double start_time = (double)clock() / CLOCKS_PER_SEC;
-    AnalysisReport *report = analysis_report_create();
-    if (!report) return NULL;
+    AnalysisConfig *owned = config ? NULL : config_create_default();
+    if (!config) config = owned;
+    AnalysisReport *report = config ? analysis_report_create() : NULL;
+    if (!report) {
+        config_free(owned);
+        return NULL;
+    }
 
-    /* Check if path is a file or directory */
+    double start = _now_ms();
     SourceFile *sf = source_load(path);
     if (sf) {
-        FileReport *fr = _analyze_file(sf, config);
-        if (fr) analysis_report_add_file(report, fr);
+        _add_source(report, sf, config);
         source_free(sf);
     } else {
-        /* Try as directory */
+        /* Not a readable file: try it as a directory */
         SourceFile **files = source_scan_directory(path,
             (const char *const *)config->file_extensions,
             config->file_extensions_count,
             (const char *const *)config->exclude_dirs,
             config->exclude_dirs_count);
-        if (files) {
-            for (size_t i = 0; files[i] != NULL; i++) {
-                FileReport *fr = _analyze_file(files[i], config);
-                if (fr) analysis_report_add_file(report, fr);
-            }
-            source_scan_free(files);
+        if (!files) {
+            analysis_report_free(report);
+            config_free(owned);
+            return NULL;
         }
+        for (size_t i = 0; files[i] != NULL; i++)
+            _add_source(report, files[i], config);
+        source_scan_free(files);
     }
 
-    double end_time = (double)clock() / CLOCKS_PER_SEC;
-    report->analysis_duration_ms = (end_time - start_time) * 1000.0;
-
+    report->analysis_duration_ms = _now_ms() - start;
+    config_free(owned);
     return report;
 }
 
@@ -274,21 +139,21 @@ AnalysisReport *ciopt_analyze_source(const char *source, const char *filename,
                                       AnalysisConfig *config)
 {
     if (!source) return NULL;
-    if (!config) config = config_create_default();
 
-    double start_time = (double)clock() / CLOCKS_PER_SEC;
-    AnalysisReport *report = analysis_report_create();
-    if (!report) return NULL;
-
-    SourceFile *sf = source_from_string(source, filename);
-    if (sf) {
-        FileReport *fr = _analyze_file(sf, config);
-        if (fr) analysis_report_add_file(report, fr);
-        source_free(sf);
+    AnalysisConfig *owned = config ? NULL : config_create_default();
+    if (!config) config = owned;
+    AnalysisReport *report = config ? analysis_report_create() : NULL;
+    SourceFile *sf = report ? source_from_string(source, filename) : NULL;
+    if (!sf) {
+        analysis_report_free(report);
+        config_free(owned);
+        return NULL;
     }
 
-    double end_time = (double)clock() / CLOCKS_PER_SEC;
-    report->analysis_duration_ms = (end_time - start_time) * 1000.0;
-
+    double start = _now_ms();
+    _add_source(report, sf, config);
+    source_free(sf);
+    report->analysis_duration_ms = _now_ms() - start;
+    config_free(owned);
     return report;
 }

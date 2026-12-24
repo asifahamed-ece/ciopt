@@ -55,7 +55,7 @@ typedef enum {
     CIOPT_NODE_TERNARY,
     CIOPT_NODE_SIZEOF,
     CIOPT_NODE_CAST,
-    CIOPT_NODE_COMMA,
+    CIOPT_NODE_COMMA,           /* a, b; also initializer lists */
 
     /* Declarations */
     CIOPT_NODE_ARRAY_DECL,
@@ -83,12 +83,20 @@ struct CioptNode {
     int end_lineno;
     int col_offset;
 
+    /* Filled in by the complexity estimator: position in evaluation order, the
+     * position just past the last descendant, and for loops whether the number
+     * of passes is fixed. */
+    unsigned order;
+    unsigned order_end;
+    bool constant_loop;
+
     union {
         struct {
             char *name;
             CioptNode *body;
             CioptNode *params;   /* parameter list */
             CioptNode *return_type;
+            bool has_syntax_error;   /* some of the body was not understood */
         } func_def;
 
         struct {
@@ -150,6 +158,7 @@ struct CioptNode {
 
         struct {
             char *name;
+            CioptNode *body;     /* the labelled statement */
         } label;
 
         struct {
@@ -234,7 +243,12 @@ CioptNode *ciopt_node_create(CioptNodeType type, int lineno);
 /* Add a child to a node list. Returns 0 on success, -1 on failure. */
 int ciopt_node_list_add(CioptNodeList *list, CioptNode *node);
 
-/* Free an AST node and all its children recursively. */
+/* Call visit(child, ctx) for every non-NULL direct child, in evaluation order.
+ * All analyzers walk the tree through this, so no node type is overlooked. */
+typedef void (*CioptVisitor)(CioptNode *child, void *ctx);
+void ciopt_node_visit_children(const CioptNode *node, CioptVisitor visit, void *ctx);
+
+/* Free an AST node, all its children and all its strings. */
 void ciopt_node_free(CioptNode *node);
 
 /* Free a node list (does not free the nodes themselves). */

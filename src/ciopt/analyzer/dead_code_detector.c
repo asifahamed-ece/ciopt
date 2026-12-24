@@ -1,4 +1,5 @@
 #include "dead_code_detector.h"
+#include "control_flow.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,70 +48,37 @@ int dead_code_analysis_add(DeadCodeAnalysis *dca, const char *kind,
     return 0;
 }
 
-/* Check for unreachable code after return/break/continue/goto */
-static void _check_unreachable_recursive(CioptNode *node, DeadCodeAnalysis *dca);
-
-static void _check_unreachable(CioptNode *node, DeadCodeAnalysis *dca)
+/* A stray `;`, the `break;` people write after `return` in a switch, or a last
+ * `return` after exit() that is only there to satisfy the compiler */
+static bool _is_harmless(const CioptNode *stmt, bool last)
 {
-    if (!node || node->type != CIOPT_NODE_BLOCK) return;
-
-    for (size_t i = 0; i < node->data.block.stmts.count; i++) {
-        CioptNode *stmt = node->data.block.stmts.nodes[i];
-
-        /* Check if this statement is a jump */
-        if (ciopt_node_is_jump(stmt->type)) {
-            /* Everything after this in the same block is unreachable */
-            for (size_t j = i + 1; j < node->data.block.stmts.count; j++) {
-                CioptNode *dead = node->data.block.stmts.nodes[j];
-                dead_code_analysis_add(dca, "unreachable",
-                    dead->lineno, dead->end_lineno, "",
-                    "Unreachable code after jump statement",
-                    "Remove unreachable code or restructure control flow.");
-            }
-            break;
-        }
-
-        /* Recursively check inside if/else bodies, switches, etc. */
-        if (stmt->type == CIOPT_NODE_IF) {
-            if (stmt->data.if_stmt.then_body)
-                _check_unreachable(stmt->data.if_stmt.then_body, dca);
-            if (stmt->data.if_stmt.else_body)
-                _check_unreachable(stmt->data.if_stmt.else_body, dca);
-        } else if (stmt->type == CIOPT_NODE_SWITCH) {
-            /* Check each case body */
-            if (stmt->data.switch_stmt.body)
-                _check_unreachable_recursive(stmt->data.switch_stmt.body, dca);
-        } else if (stmt->type == CIOPT_NODE_FOR ||
-                   stmt->type == CIOPT_NODE_WHILE ||
-                   stmt->type == CIOPT_NODE_DO_WHILE) {
-            /* Check loop bodies */
-            CioptNode *body = (stmt->type == CIOPT_NODE_FOR) ?
-                              stmt->data.for_loop.body : stmt->data.loop.body;
-            if (body)
-                _check_unreachable(body, dca);
-        } else if (stmt->type == CIOPT_NODE_BLOCK) {
-            /* Nested block */
-            _check_unreachable(stmt, dca);
-        }
-    }
+    return stmt->type == CIOPT_NODE_BREAK || (last && stmt->type == CIOPT_NODE_RETURN) ||
+           (stmt->type == CIOPT_NODE_EXPR_STMT && !stmt->data.expr_stmt.expr);
 }
 
-static void _check_unreachable_recursive(CioptNode *node, DeadCodeAnalysis *dca)
+static void _check_unreachable(CioptNode *node, void *ctx)
 {
-    if (!node) return;
+    DeadCodeAnalysis *dca = (DeadCodeAnalysis *)ctx;
+    if (node->type != CIOPT_NODE_BLOCK) {
+        ciopt_node_visit_children(node, _check_unreachable, dca);
+        return;
+    }
 
-    if (node->type == CIOPT_NODE_BLOCK) {
-        _check_unreachable(node, dca);
-    } else if (node->type == CIOPT_NODE_CASE) {
-        /* Check case body - look for jumps and unreachable code within */
-        if (node->data.case_stmt.body) {
-            _check_unreachable(node->data.case_stmt.body, dca);
+    bool reachable = true;
+    for (size_t i = 0; i < node->data.block.stmts.count; i++) {
+        CioptNode *stmt = node->data.block.stmts.nodes[i];
+        /* A label or case can be reached from elsewhere */
+        if (!reachable && ciopt_has_entry_point(stmt)) reachable = true;
+        if (!reachable) {
+            if (!_is_harmless(stmt, i + 1 == node->data.block.stmts.count))
+                dead_code_analysis_add(dca, "unreachable",
+                    stmt->lineno, stmt->end_lineno, "",
+                    "Unreachable code: the statements before it never continue here",
+                    "Remove unreachable code or restructure control flow.");
+            continue;
         }
-    } else if (node->type == CIOPT_NODE_IF) {
-        if (node->data.if_stmt.then_body)
-            _check_unreachable(node->data.if_stmt.then_body, dca);
-        if (node->data.if_stmt.else_body)
-            _check_unreachable(node->data.if_stmt.else_body, dca);
+        _check_unreachable(stmt, dca);
+        if (ciopt_never_continues(stmt)) reachable = false;
     }
 }
 
@@ -119,11 +87,7 @@ DeadCodeAnalysis *detect_dead_code(CioptNode *func_node)
     if (!func_node || func_node->type != CIOPT_NODE_FUNCTION_DEF) return NULL;
 
     DeadCodeAnalysis *dca = dead_code_analysis_create();
-    if (!dca) return NULL;
-
-    /* Check for unreachable code in the function body */
-    if (func_node->data.func_def.body)
+    if (dca && func_node->data.func_def.body)
         _check_unreachable(func_node->data.func_def.body, dca);
-
     return dca;
 }

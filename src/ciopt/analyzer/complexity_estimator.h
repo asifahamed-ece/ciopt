@@ -5,8 +5,6 @@
 #include <stddef.h>
 #include "../parser/ast.h"
 #include "../config.h"
-#include "loop_detector.h"
-#include "recursion_detector.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -15,20 +13,28 @@ extern "C" {
 /*============================================================================
  * Big-O complexity estimation engine.
  *
- * Estimates time complexity for C functions using:
- * - AST-based loop nesting analysis
- * - Recursion pattern detection
- * - Built-in function complexity knowledge (qsort, strlen, etc.)
+ * One bottom-up rule gives the cost of a function:
+ *   - statements in sequence cost as much as the most expensive one;
+ *   - a loop costs its number of passes times the cost of one pass;
+ *   - a call costs what the called function costs, taken from this file or
+ *     from a table of C library functions;
+ *   - recursion is solved from the number of calls made on one path and from
+ *     how the arguments shrink.
+ *
+ * Different input sizes (n, m, a string's length) are all treated as n. A cost
+ * with no class of its own is rounded up: n^2 log n is reported as O(n^3).
  *============================================================================*/
 
 /* Explanation for a complexity component */
 typedef struct {
-    char *source;       /* "loop", "recursion", "call" */
+    char *source;       /* "loop", "recursion", "call" or "note" */
     ComplexityClass complexity;
     int lineno;
     char *description;
     char *detail;
 } ComplexityExplanation;
+
+/* Result of complexity estimation for a single function */
 typedef struct {
     char *function_name;
     int lineno;
@@ -37,43 +43,21 @@ typedef struct {
     double confidence;          /* 0.0 (guess) to 1.0 (certain) */
     ComplexityExplanation *explanations;
     size_t explanations_count;
-    LoopAnalysis *loop_analysis;
-    RecursionInfo *recursion_info;
-    int *bottleneck_lines;
-    size_t bottleneck_lines_count;
-    char *bottleneck_description;
     char **warnings;
     size_t warnings_count;
 } ComplexityResult;
 
-/* Create a ComplexityResult */
-ComplexityResult *complexity_result_create(const char *func_name, int lineno);
+/* Estimate every function defined at the top level of a program.
+ * Returns an array with one result per CIOPT_NODE_FUNCTION_DEF, in source
+ * order, or NULL on failure. Free each result, then the array. Also fills in
+ * the estimator fields of the AST nodes. */
+ComplexityResult **estimate_program_complexity(CioptNode *program, size_t *count);
 
 /* Free a ComplexityResult */
 void complexity_result_free(ComplexityResult *result);
 
-/* Combine two complexity classes.
- * For nested loops: multiply (O(n) * O(n) = O(n²))
- * For sequential code: take the max. */
-ComplexityClass combine_complexities(ComplexityClass c1, ComplexityClass c2,
-                                      const char *operation);
-
-/* Estimate the Big-O time complexity of a function.
- * func_node: The function AST node to analyze.
- * all_function_names: NULL-terminated array of all function names for recursion analysis.
- * function_count: Number of function names. */
-ComplexityResult *estimate_complexity(CioptNode *func_node,
-                                       const char *const *all_function_names,
-                                       size_t function_count);
-
-/* Known C function complexities */
+/* Worst-case cost of a C library function, or COMPLEXITY_UNKNOWN. */
 ComplexityClass get_known_function_complexity(const char *func_name);
-
-/* Public API to add explanations (used for Call Graph resolution) */
-void complexity_result_add_explanation(ComplexityResult *r, const char *source,
-                                       ComplexityClass c, int lineno,
-                                       const char *desc, const char *detail);                                       
-/* Result of complexity estimation for a single function */
 
 #ifdef __cplusplus
 }

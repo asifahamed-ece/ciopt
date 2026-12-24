@@ -1,595 +1,805 @@
 #include "ts_parser.h"
-#include <stdio.h>
+#include <ctype.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* Tree-sitter API */
 #include <tree_sitter/api.h>
 
 /* Tree-sitter C grammar parser (generated) */
 extern const TSLanguage *tree_sitter_c(void);
 
-/* Forward declarations for CST walker */
-static CioptNode *_walk_ts_node(TSNode node, const char *source);
-static const char *_ts_node_type(TSNode node);
+/* Every later pass recurses over the AST, so bounding its depth here is what
+ * keeps deeply nested input from exhausting the stack anywhere. */
+#define MAX_AST_DEPTH 1000
 
-/* Parse C source code into our AST */
+typedef struct {
+    char *name;
+    long long value;
+} Constant;
+
+typedef struct {
+    const char *source;
+    TsParseInfo info;
+    int depth;
+    bool in_function;
+    Constant *constants;        /* object-like macros and enumerators */
+    size_t constants_count;
+    size_t constants_capacity;
+} Parser;
+
+static CioptNode *_convert(Parser *ps, TSNode node);
+
+/* =========================================================================
+ * Small helpers
+ * ========================================================================= */
+
+static bool _is(TSNode node, const char *type)
+{
+    return !ts_node_is_null(node) && strcmp(ts_node_type(node), type) == 0;
+}
+
+static TSNode _field(TSNode node, const char *name)
+{
+    return ts_node_child_by_field_name(node, name, (uint32_t)strlen(name));
+}
+
+static char *_text(Parser *ps, TSNode node)
+{
+    if (ts_node_is_null(node)) return NULL;
+    uint32_t start = ts_node_start_byte(node);
+    size_t len = ts_node_end_byte(node) - start;
+    char *text = (char *)malloc(len + 1);
+    if (!text) return NULL;
+    memcpy(text, ps->source + start, len);
+    text[len] = '\0';
+    return text;
+}
+
+static CioptNode *_new_node(CioptNodeType type, TSNode node)
+{
+    CioptNode *result = ciopt_node_create(type, (int)ts_node_start_point(node).row + 1);
+    if (result) {
+        result->end_lineno = (int)ts_node_end_point(node).row + 1;
+        result->col_offset = (int)ts_node_start_point(node).column;
+    }
+    return result;
+}
+
+/* Convert a named field; a missing field gives NULL. */
+static CioptNode *_convert_field(Parser *ps, TSNode node, const char *name)
+{
+    TSNode child = _field(node, name);
+    return ts_node_is_null(child) ? NULL : _convert(ps, child);
+}
+
+static void _append(CioptNodeList *list, CioptNode *node)
+{
+    if (node && ciopt_node_list_add(list, node) != 0)
+        ciopt_node_free(node);
+}
+
+/* =========================================================================
+ * Compile-time constants: `#define SIZE 64` and enumerators
+ * ========================================================================= */
+
+static bool _is_upper_name(const char *text, size_t len)
+{
+    for (size_t i = 0; i < len; i++)
+        if (islower((unsigned char)text[i])) return false;
+    return len > 0;
+}
+
+/* True for text made only of numbers, operators, sizeof and other macros. */
+static bool _is_constant_text(const char *text)
+{
+    if (strstr(text, "->")) return false;      /* a hardware register */
+    bool any = false;
+    for (const char *p = text; *p;) {
+        unsigned char c = (unsigned char)*p;
+        if (isdigit(c)) {
+            while (isalnum((unsigned char)*p) || *p == '.') p++;
+            any = true;
+        } else if (isalpha(c) || c == '_') {
+            const char *start = p;
+            while (isalnum((unsigned char)*p) || *p == '_') p++;
+            size_t len = (size_t)(p - start);
+            if (!(len == 6 && strncmp(start, "sizeof", 6) == 0) &&
+                !_is_upper_name(start, len))
+                return false;
+            any = true;
+        } else if (isspace(c) || strchr("()+-*/%<>&|^~", c)) {
+            p++;
+        } else {
+            return false;
+        }
+    }
+    return any;
+}
+
+static void _add_constant(Parser *ps, char *name, long long value)
+{
+    if (!name) return;
+    if (ps->constants_count == ps->constants_capacity) {
+        size_t capacity = ps->constants_capacity ? ps->constants_capacity * 2 : 32;
+        Constant *grown = (Constant *)realloc(ps->constants, capacity * sizeof(Constant));
+        if (!grown) { free(name); return; }
+        ps->constants = grown;
+        ps->constants_capacity = capacity;
+    }
+    ps->constants[ps->constants_count].name = name;
+    ps->constants[ps->constants_count++].value = value;
+}
+
+static int _compare_constants(const void *a, const void *b)
+{
+    return strcmp(((const Constant *)a)->name, ((const Constant *)b)->name);
+}
+
+/* The exact value rarely matters, only that it is fixed. When it is not a
+ * plain number, 2 stands in: any small value other than 0 and 1 would do. */
+static long long _constant_value(const char *text)
+{
+    while (*text == '(' || isspace((unsigned char)*text)) text++;
+    char *end;
+    long long value = strtoll(text, &end, 0);
+    while (*end && strchr("uUlL) \t", *end)) end++;
+    return end != text && *end == '\0' ? value : 2;
+}
+
+static void _collect_constants(Parser *ps, TSNode node, int depth)
+{
+    if (depth > MAX_AST_DEPTH) return;
+    if (_is(node, "preproc_def")) {
+        char *value = _text(ps, _field(node, "value"));
+        if (value) {
+            char *comment = strstr(value, "/*");
+            if (!comment) comment = strstr(value, "//");
+            if (comment) *comment = '\0';
+            if (_is_constant_text(value))
+                _add_constant(ps, _text(ps, _field(node, "name")), _constant_value(value));
+            free(value);
+        }
+        return;
+    }
+    if (_is(node, "enumerator")) {
+        _add_constant(ps, _text(ps, _field(node, "name")), 2);
+        return;
+    }
+    TSTreeCursor cursor = ts_tree_cursor_new(node);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            TSNode child = ts_tree_cursor_current_node(&cursor);
+            if (ts_node_is_named(child)) _collect_constants(ps, child, depth + 1);
+        } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+}
+
+/* =========================================================================
+ * Clean-up before parsing
+ *
+ * Tree-sitter sees the source before the preprocessor, so a few very common
+ * idioms look like syntax errors. They are overwritten with spaces, which
+ * keeps every line and column where it was.
+ * ========================================================================= */
+
+/* Annotations that are macros and do not change what the code does. */
+static const char *_annotations[] = {
+    "__IO", "__I", "__O", "__IM", "__OM", "__IOM",                      /* CMSIS */
+    "__STATIC_INLINE", "__STATIC_FORCEINLINE", "__WEAK", "__weak",
+    "__PACKED", "__packed", "__RAM_FUNC",
+    "IRAM_ATTR", "DRAM_ATTR", "ICACHE_RAM_ATTR",                        /* ESP */
+    "__init", "__exit", "__initdata", "__exitdata", "__user",           /* Linux */
+    "__iomem", "__force", "__always_inline", "__must_check", "__cold", "__percpu",
+};
+
+static bool _is_word_char(char c)
+{
+    return isalnum((unsigned char)c) || c == '_';
+}
+
+static void _blank_annotations(char *line, size_t len)
+{
+    for (size_t i = 0; i < len;) {
+        if (!_is_word_char(line[i])) { i++; continue; }
+        size_t end = i;
+        while (end < len && _is_word_char(line[end])) end++;
+        for (size_t a = 0; a < sizeof(_annotations) / sizeof(_annotations[0]); a++)
+            if (strlen(_annotations[a]) == end - i && memcmp(line + i, _annotations[a], end - i) == 0)
+                memset(line + i, ' ', end - i);
+        i = end;
+    }
+}
+
+/* The directive on a line ("if", "endif", ...) copied to word, and the text
+ * after it, or NULL if the line is not a directive. */
+static const char *_directive(const char *line, size_t len, char word[16], size_t *rest_len)
+{
+    size_t i = 0, n = 0;
+    while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
+    if (i == len || line[i] != '#') return NULL;
+    i++;
+    while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
+    while (i < len && _is_word_char(line[i]) && n < 15) word[n++] = line[i++];
+    word[n] = '\0';
+    while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
+    *rest_len = len - i;
+    return line + i;
+}
+
+static bool _tests_cplusplus(const char *word, const char *rest, size_t len)
+{
+    static const char *forms[] = { "defined(__cplusplus)", "defined (__cplusplus)", "defined __cplusplus" };
+    if (strcmp(word, "ifdef") == 0) return len >= 11 && memcmp(rest, "__cplusplus", 11) == 0;
+    if (strcmp(word, "if") != 0) return false;
+    for (size_t i = 0; i < sizeof(forms) / sizeof(forms[0]); i++)
+        if (len >= strlen(forms[i]) && memcmp(rest, forms[i], strlen(forms[i])) == 0) return true;
+    return false;
+}
+
+static void _clean_source(char *source, size_t length)
+{
+    int depth = 0;          /* #if nesting inside a C++ block, 0 when outside */
+    bool hidden = false;    /* in the C++ half, as opposed to its #else */
+    for (size_t start = 0; start < length;) {
+        const char *newline = (const char *)memchr(source + start, '\n', length - start);
+        size_t len = newline ? (size_t)(newline - (source + start)) : length - start;
+        char *line = source + start;
+        char word[16];
+        size_t rest_len = 0;
+        const char *rest = _directive(line, len, word, &rest_len);
+        bool blank = hidden;
+        if (rest && depth == 0) {
+            if (_tests_cplusplus(word, rest, rest_len)) { depth = 1; hidden = blank = true; }
+        } else if (rest) {
+            if (strncmp(word, "if", 2) == 0) depth++;
+            else if (strcmp(word, "endif") == 0 && --depth == 0) { hidden = false; blank = true; }
+            else if (depth == 1 && strncmp(word, "el", 2) == 0) { hidden = false; blank = true; }
+        }
+        if (blank) {
+            for (size_t i = 0; i < len; i++) if (line[i] != '\r') line[i] = ' ';
+        } else if (!rest) {
+            _blank_annotations(line, len);
+        }
+        start += len + 1;
+    }
+}
+
+/* =========================================================================
+ * CST to AST conversion
+ * ========================================================================= */
+
+/* Nodes that only group others. Their contents belong to the enclosing list,
+ * so code inside #ifdef, extern "C" or a syntax error is still analyzed. */
+static bool _is_transparent(TSNode node)
+{
+    static const char *types[] = {
+        "preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif",
+        "preproc_elifdef", "linkage_specification", "declaration_list", "ERROR",
+    };
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++)
+        if (_is(node, types[i])) return true;
+    return false;
+}
+
+static void _append_children(Parser *ps, CioptNodeList *list, TSNode node, int depth);
+
+static bool _is_conditional_group(TSNode node)
+{
+    return _is(node, "preproc_if") || _is(node, "preproc_ifdef") ||
+           _is(node, "preproc_elif") || _is(node, "preproc_elifdef");
+}
+
+/* Inside a function #if/#else are alternatives, like if/else. Listing them one
+ * after the other would make the second look unreachable after a return. */
+static CioptNode *_convert_conditional_group(Parser *ps, TSNode node, int depth)
+{
+    CioptNode *result = _new_node(CIOPT_NODE_IF, node);
+    CioptNode *body = _new_node(CIOPT_NODE_BLOCK, node);
+    if (!result || !body) {
+        ciopt_node_free(result);
+        ciopt_node_free(body);
+        return NULL;
+    }
+    result->data.if_stmt.then_body = body;
+    _append_children(ps, &body->data.block.stmts, node, depth + 1);
+
+    TSNode alternative = _field(node, "alternative");
+    if (_is_conditional_group(alternative) && depth < MAX_AST_DEPTH) {
+        result->data.if_stmt.else_body = _convert_conditional_group(ps, alternative, depth + 1);
+    } else if (_is(alternative, "preproc_else")) {
+        CioptNode *other = _new_node(CIOPT_NODE_BLOCK, alternative);
+        if (other) _append_children(ps, &other->data.block.stmts, alternative, depth + 1);
+        result->data.if_stmt.else_body = other;
+    }
+    return result;
+}
+
+static void _append_converted(Parser *ps, CioptNodeList *list, TSNode child, int depth)
+{
+    if (ps->in_function && _is_conditional_group(child)) {
+        _append(list, _convert_conditional_group(ps, child, depth));
+        return;
+    }
+    if (_is_transparent(child)) _append_children(ps, list, child, depth + 1);
+    else _append(list, _convert(ps, child));
+}
+
+static void _append_children(Parser *ps, CioptNodeList *list, TSNode node, int depth)
+{
+    if (depth > MAX_AST_DEPTH) return;
+    bool disabled = false;
+    if (_is(node, "preproc_if")) {
+        char *condition = _text(ps, _field(node, "condition"));
+        disabled = condition && strcmp(condition, "0") == 0;
+        free(condition);
+    }
+
+    TSTreeCursor cursor = ts_tree_cursor_new(node);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            TSNode child = ts_tree_cursor_current_node(&cursor);
+            if (!ts_node_is_named(child)) continue;
+            const char *field = ts_tree_cursor_current_field_name(&cursor);
+            if (field && (strcmp(field, "condition") == 0 || strcmp(field, "name") == 0 ||
+                          strcmp(field, "value") == 0))
+                continue;
+            bool alternative = field && strcmp(field, "alternative") == 0;
+            if (alternative && ps->in_function) continue;   /* handled by the caller */
+            if (disabled && !alternative) continue;
+            _append_converted(ps, list, child, depth);
+        } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+}
+
+/* Follow pointers, arrays, parentheses and parameter lists down to the name. */
+static char *_declared_name(Parser *ps, TSNode declarator)
+{
+    while (!ts_node_is_null(declarator)) {
+        if (_is(declarator, "identifier") || _is(declarator, "field_identifier"))
+            return _text(ps, declarator);
+        TSNode next = _field(declarator, "declarator");
+        for (uint32_t i = 0; ts_node_is_null(next) && i < ts_node_named_child_count(declarator); i++) {
+            TSNode child = ts_node_named_child(declarator, i);
+            if (strstr(ts_node_type(child), "declarator") || _is(child, "identifier"))
+                next = child;
+        }
+        declarator = next;
+    }
+    return NULL;
+}
+
+/* The innermost function_declarator, which holds the function's own
+ * parameters even when it returns a pointer or a function pointer. */
+static TSNode _function_declarator(TSNode declarator)
+{
+    TSNode found = { 0 };
+    while (!ts_node_is_null(declarator)) {
+        if (_is(declarator, "function_declarator")) found = declarator;
+        TSNode next = _field(declarator, "declarator");
+        if (ts_node_is_null(next) && _is(declarator, "parenthesized_declarator"))
+            next = ts_node_named_child(declarator, 0);
+        declarator = next;
+    }
+    return found;
+}
+
+static CioptNode *_convert_params(Parser *ps, TSNode declarator)
+{
+    TSNode function = _function_declarator(declarator);
+    if (ts_node_is_null(function)) return NULL;
+    TSNode params = _field(function, "parameters");
+    if (ts_node_is_null(params)) return NULL;
+
+    CioptNode *list = _new_node(CIOPT_NODE_PARAM_LIST, params);
+    if (!list) return NULL;
+    for (uint32_t i = 0; i < ts_node_named_child_count(params); i++) {
+        TSNode param = ts_node_named_child(params, i);
+        /* K&R style parameters are bare identifiers */
+        char *name = _is(param, "identifier") ? _text(ps, param)
+                                              : _declared_name(ps, _field(param, "declarator"));
+        if (!name) continue;
+        CioptNode *id = _new_node(CIOPT_NODE_IDENTIFIER, param);
+        if (id) id->data.identifier.name = name;
+        else free(name);
+        _append(&list->data.block.stmts, id);
+    }
+    return list;
+}
+
+static CioptNode *_convert_function(Parser *ps, TSNode node)
+{
+    CioptNode *func = _new_node(CIOPT_NODE_FUNCTION_DEF, node);
+    if (!func) return NULL;
+    TSNode declarator = _field(node, "declarator");
+    func->data.func_def.name = _declared_name(ps, declarator);
+    if (!func->data.func_def.name) func->data.func_def.name = strdup("<anonymous>");
+    if (!func->data.func_def.name) {
+        ciopt_node_free(func);
+        return NULL;
+    }
+    func->data.func_def.params = _convert_params(ps, declarator);
+    func->data.func_def.has_syntax_error = ts_node_has_error(node);
+    bool outer = ps->in_function;
+    ps->in_function = true;
+    func->data.func_def.body = _convert_field(ps, node, "body");
+    ps->in_function = outer;
+    return func;
+}
+
+/* `int i = 0, *p, a[4];` gives one VARIABLE_DECL per name, grouped in a COMMA
+ * node when there are several. */
+static CioptNode *_convert_declaration(Parser *ps, TSNode node)
+{
+    CioptNode *group = _new_node(CIOPT_NODE_COMMA, node);
+    if (!group) return NULL;
+    TSTreeCursor cursor = ts_tree_cursor_new(node);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            const char *field = ts_tree_cursor_current_field_name(&cursor);
+            if (!field || strcmp(field, "declarator") != 0) continue;
+            TSNode declarator = ts_tree_cursor_current_node(&cursor);
+            bool has_init = _is(declarator, "init_declarator");
+            TSNode function = _function_declarator(declarator);
+            bool is_function = !has_init && !ts_node_is_null(function) &&
+                               _is(_field(function, "declarator"), "identifier");
+            CioptNode *decl = _new_node(is_function ? CIOPT_NODE_FUNCTION_DECL
+                                                    : CIOPT_NODE_VARIABLE_DECL, declarator);
+            if (!decl) continue;
+            char *name = _declared_name(ps, declarator);
+            if (is_function) {
+                decl->data.func_decl.name = name;
+            } else {
+                decl->data.var_decl.name = name;
+                if (has_init) decl->data.var_decl.init = _convert_field(ps, declarator, "value");
+            }
+            _append(&group->data.comma.exprs, decl);
+        } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+
+    CioptNodeList *list = &group->data.comma.exprs;
+    if (list->count == 1) {
+        CioptNode *only = list->nodes[0];
+        list->count = 0;
+        ciopt_node_free(group);
+        return only;
+    }
+    if (list->count == 0) {
+        ciopt_node_free(group);
+        return NULL;
+    }
+    return group;
+}
+
+/* A node whose children all go into one list: blocks and expression groups. */
+static CioptNode *_convert_group(Parser *ps, TSNode node, CioptNodeType type)
+{
+    CioptNode *group = _new_node(type, node);
+    if (group)
+        _append_children(ps, type == CIOPT_NODE_COMMA ? &group->data.comma.exprs
+                                                      : &group->data.block.stmts, node, 0);
+    return group;
+}
+
+static CioptNode *_convert_first_child(Parser *ps, TSNode node)
+{
+    for (uint32_t i = 0; i < ts_node_named_child_count(node); i++) {
+        CioptNode *child = _convert(ps, ts_node_named_child(node, i));
+        if (child) return child;
+    }
+    return NULL;
+}
+
+static CioptNode *_convert_case(Parser *ps, TSNode node)
+{
+    CioptNode *result = _new_node(CIOPT_NODE_CASE, node);
+    if (!result) return NULL;
+    result->data.case_stmt.value = _convert_field(ps, node, "value");
+    /* _append_children skips the "value" field, leaving the statements */
+    result->data.case_stmt.body = _convert_group(ps, node, CIOPT_NODE_BLOCK);
+    return result;
+}
+
+static CioptNode *_int_node(TSNode node, long long value)
+{
+    CioptNode *result = _new_node(CIOPT_NODE_INT_LITERAL, node);
+    if (result) result->data.int_literal.value = value;
+    return result;
+}
+
+static CioptNode *_convert_number(Parser *ps, TSNode node)
+{
+    char *text = _text(ps, node);
+    if (!text) return NULL;
+    bool hex = text[0] == '0' && (text[1] == 'x' || text[1] == 'X');
+    bool is_float = strpbrk(text, hex ? ".pP" : ".eE") != NULL;
+    CioptNode *result;
+    if (is_float) {
+        result = _new_node(CIOPT_NODE_FLOAT_LITERAL, node);
+        if (result) result->data.float_literal.value = strtod(text, NULL);
+    } else {
+        result = _int_node(node, strtoll(text, NULL, 0));
+    }
+    free(text);
+    return result;
+}
+
+static CioptNode *_convert_identifier(Parser *ps, TSNode node)
+{
+    char *name = _text(ps, node);
+    if (!name) return NULL;
+    Constant key = { name, 0 };
+    const Constant *constant = ps->constants_count == 0 ? NULL :
+        (const Constant *)bsearch(&key, ps->constants, ps->constants_count,
+                                  sizeof(Constant), _compare_constants);
+    if (constant) {
+        free(name);
+        return _int_node(node, constant->value);
+    }
+    CioptNode *result = _new_node(CIOPT_NODE_IDENTIFIER, node);
+    if (result) result->data.identifier.name = name;
+    else free(name);
+    return result;
+}
+
+static CioptNode *_convert_call(Parser *ps, TSNode node)
+{
+    CioptNode *call = _new_node(CIOPT_NODE_CALL, node);
+    if (!call) return NULL;
+    TSNode function = _field(node, "function");
+    while (_is(function, "parenthesized_expression") && ts_node_named_child_count(function) == 1)
+        function = ts_node_named_child(function, 0);
+    call->data.call.name = _text(ps, function);
+    if (!_is(function, "identifier") && !ts_node_is_null(function))
+        call->data.call.callee = _convert(ps, function);
+    TSNode args = _field(node, "arguments");
+    if (!ts_node_is_null(args)) _append_children(ps, &call->data.call.args, args, 0);
+    return call;
+}
+
+static CioptNode *_convert_unary(Parser *ps, TSNode node)
+{
+    CioptNode *result = _new_node(CIOPT_NODE_UNARY_OP, node);
+    if (!result) return NULL;
+    TSNode op = _field(node, "operator");
+    TSNode argument = _field(node, "argument");
+    result->data.unary_op.op = _text(ps, op);
+    result->data.unary_op.prefix = ts_node_is_null(argument) ||
+        ts_node_start_byte(op) < ts_node_start_byte(argument);
+    result->data.unary_op.operand = _convert_field(ps, node, "argument");
+    return result;
+}
+
+static CioptNode *_convert_kind(Parser *ps, TSNode node)
+{
+    CioptNode *r;
+
+    if (_is(node, "comment")) return NULL;
+
+    /* Declarations */
+    if (_is(node, "function_definition")) return _convert_function(ps, node);
+    if (_is(node, "declaration")) return _convert_declaration(ps, node);
+
+    /* Statements */
+    if (_is(node, "compound_statement") || _is(node, "attributed_statement"))
+        return _convert_group(ps, node, CIOPT_NODE_BLOCK);
+    if (_is(node, "expression_statement")) {
+        if ((r = _new_node(CIOPT_NODE_EXPR_STMT, node)))
+            r->data.expr_stmt.expr = _convert_first_child(ps, node);
+        return r;
+    }
+    if (_is(node, "if_statement")) {
+        if ((r = _new_node(CIOPT_NODE_IF, node))) {
+            r->data.if_stmt.condition = _convert_field(ps, node, "condition");
+            r->data.if_stmt.then_body = _convert_field(ps, node, "consequence");
+            r->data.if_stmt.else_body = _convert_field(ps, node, "alternative");
+        }
+        return r;
+    }
+    if (_is(node, "for_statement")) {
+        if ((r = _new_node(CIOPT_NODE_FOR, node))) {
+            r->data.for_loop.init = _convert_field(ps, node, "initializer");
+            r->data.for_loop.condition = _convert_field(ps, node, "condition");
+            r->data.for_loop.update = _convert_field(ps, node, "update");
+            r->data.for_loop.body = _convert_field(ps, node, "body");
+        }
+        return r;
+    }
+    if (_is(node, "while_statement") || _is(node, "do_statement")) {
+        r = _new_node(_is(node, "do_statement") ? CIOPT_NODE_DO_WHILE : CIOPT_NODE_WHILE, node);
+        if (r) {
+            r->data.loop.condition = _convert_field(ps, node, "condition");
+            r->data.loop.body = _convert_field(ps, node, "body");
+        }
+        return r;
+    }
+    if (_is(node, "switch_statement")) {
+        if ((r = _new_node(CIOPT_NODE_SWITCH, node))) {
+            r->data.switch_stmt.value = _convert_field(ps, node, "condition");
+            r->data.switch_stmt.body = _convert_field(ps, node, "body");
+        }
+        return r;
+    }
+    if (_is(node, "case_statement")) return _convert_case(ps, node);
+    if (_is(node, "return_statement")) {
+        if ((r = _new_node(CIOPT_NODE_RETURN, node)))
+            r->data.return_stmt.value = _convert_first_child(ps, node);
+        return r;
+    }
+    if (_is(node, "break_statement")) return _new_node(CIOPT_NODE_BREAK, node);
+    if (_is(node, "continue_statement")) return _new_node(CIOPT_NODE_CONTINUE, node);
+    if (_is(node, "goto_statement")) {
+        if ((r = _new_node(CIOPT_NODE_GOTO, node)))
+            r->data.goto_stmt.name = _text(ps, _field(node, "label"));
+        return r;
+    }
+    if (_is(node, "labeled_statement")) {
+        if ((r = _new_node(CIOPT_NODE_LABEL, node))) {
+            r->data.label.name = _text(ps, _field(node, "label"));
+            r->data.label.body = _convert_first_child(ps, node);
+        }
+        return r;
+    }
+
+    /* Expressions */
+    if (_is(node, "identifier")) return _convert_identifier(ps, node);
+    if (_is(node, "number_literal")) return _convert_number(ps, node);
+    if (_is(node, "true")) return _int_node(node, 1);
+    if (_is(node, "false")) return _int_node(node, 0);
+    if (_is(node, "null")) {
+        if ((r = _new_node(CIOPT_NODE_IDENTIFIER, node)))
+            r->data.identifier.name = strdup("NULL");
+        return r;
+    }
+    if (_is(node, "char_literal")) return _new_node(CIOPT_NODE_CHAR_LITERAL, node);
+    if (_is(node, "string_literal") || _is(node, "concatenated_string")) {
+        if ((r = _new_node(CIOPT_NODE_STRING_LITERAL, node)))
+            r->data.string_literal.value = _text(ps, node);
+        return r;
+    }
+    /* The operand of sizeof is not evaluated, so it is not converted */
+    if (_is(node, "sizeof_expression") || _is(node, "offsetof_expression") ||
+        _is(node, "alignof_expression"))
+        return _new_node(CIOPT_NODE_SIZEOF, node);
+    if (_is(node, "binary_expression")) {
+        if ((r = _new_node(CIOPT_NODE_BINARY_OP, node))) {
+            r->data.binary_op.op = _text(ps, _field(node, "operator"));
+            r->data.binary_op.left = _convert_field(ps, node, "left");
+            r->data.binary_op.right = _convert_field(ps, node, "right");
+        }
+        return r;
+    }
+    if (_is(node, "assignment_expression")) {
+        if ((r = _new_node(CIOPT_NODE_ASSIGNMENT, node))) {
+            r->data.assignment.op = _text(ps, _field(node, "operator"));
+            r->data.assignment.target = _convert_field(ps, node, "left");
+            r->data.assignment.value = _convert_field(ps, node, "right");
+        }
+        return r;
+    }
+    if (_is(node, "update_expression") || _is(node, "unary_expression") ||
+        _is(node, "pointer_expression"))
+        return _convert_unary(ps, node);
+    if (_is(node, "call_expression")) return _convert_call(ps, node);
+    if (_is(node, "subscript_expression")) {
+        if ((r = _new_node(CIOPT_NODE_SUBSCRIPT, node))) {
+            r->data.subscript.object = _convert_field(ps, node, "argument");
+            r->data.subscript.index = _convert_field(ps, node, "index");
+        }
+        return r;
+    }
+    if (_is(node, "field_expression")) {
+        if ((r = _new_node(CIOPT_NODE_MEMBER_ACCESS, node))) {
+            r->data.member_access.object = _convert_field(ps, node, "argument");
+            r->data.member_access.member = _text(ps, _field(node, "field"));
+            r->data.member_access.arrow = _is(_field(node, "operator"), "->");
+        }
+        return r;
+    }
+    if (_is(node, "conditional_expression")) {
+        if ((r = _new_node(CIOPT_NODE_TERNARY, node))) {
+            r->data.ternary.condition = _convert_field(ps, node, "condition");
+            r->data.ternary.then_expr = _convert_field(ps, node, "consequence");
+            r->data.ternary.else_expr = _convert_field(ps, node, "alternative");
+        }
+        return r;
+    }
+    if (_is(node, "cast_expression")) {
+        if ((r = _new_node(CIOPT_NODE_CAST, node)))
+            r->data.cast.expr = _convert_field(ps, node, "value");
+        return r;
+    }
+    if (_is(node, "comma_expression") || _is(node, "initializer_list"))
+        return _convert_group(ps, node, CIOPT_NODE_COMMA);
+    if (_is(node, "initializer_pair") || _is(node, "compound_literal_expression"))
+        return _convert_field(ps, node, "value");
+
+    /* Wrappers: the interesting part is the first thing inside */
+    if (_is(node, "parenthesized_expression") || _is(node, "else_clause"))
+        return _convert_first_child(ps, node);
+
+    return NULL;    /* types, comments, preprocessor lines, assembly */
+}
+
+static CioptNode *_convert(Parser *ps, TSNode node)
+{
+    if (ps->depth >= MAX_AST_DEPTH) {
+        if (!ps->info.too_deep_line)
+            ps->info.too_deep_line = (int)ts_node_start_point(node).row + 1;
+        return NULL;
+    }
+    ps->depth++;
+    CioptNode *result = _convert_kind(ps, node);
+    ps->depth--;
+    return result;
+}
+
+/* Line of the first syntax error, or 0. Follows only the branch that has it. */
+static int _first_error_line(TSNode node)
+{
+    while (ts_node_has_error(node)) {
+        if (ts_node_is_error(node) || ts_node_is_missing(node)) break;
+        uint32_t count = ts_node_child_count(node);
+        TSNode next = { 0 };
+        for (uint32_t i = 0; i < count && ts_node_is_null(next); i++) {
+            TSNode child = ts_node_child(node, i);
+            if (ts_node_has_error(child) || ts_node_is_missing(child)) next = child;
+        }
+        if (ts_node_is_null(next)) break;
+        node = next;
+    }
+    return (int)ts_node_start_point(node).row + 1;
+}
+
+CioptNode *ts_parse_c_buffer(const char *source, size_t length, TsParseInfo *info)
+{
+    if (info) memset(info, 0, sizeof(*info));
+    if (!source || length > UINT32_MAX) return NULL;
+
+    char *cleaned = (char *)malloc(length + 1);
+    TSParser *parser = cleaned ? ts_parser_new() : NULL;
+    if (!parser) {
+        free(cleaned);
+        return NULL;
+    }
+    memcpy(cleaned, source, length);
+    cleaned[length] = '\0';
+    _clean_source(cleaned, length);
+    source = cleaned;
+    TSTree *tree = ts_parser_set_language(parser, tree_sitter_c())
+        ? ts_parser_parse_string(parser, NULL, source, (uint32_t)length) : NULL;
+    CioptNode *program = NULL;
+    if (tree) {
+        TSNode root = ts_tree_root_node(tree);
+        Parser ps = { .source = source };
+        if (ts_node_has_error(root)) ps.info.first_error_line = _first_error_line(root);
+        _collect_constants(&ps, root, 0);
+        if (ps.constants_count > 1)
+            qsort(ps.constants, ps.constants_count, sizeof(Constant), _compare_constants);
+
+        program = _convert_group(&ps, root, CIOPT_NODE_PROGRAM);
+        if (info) *info = ps.info;
+
+        for (size_t i = 0; i < ps.constants_count; i++) free(ps.constants[i].name);
+        free(ps.constants);
+        ts_tree_delete(tree);
+    }
+    ts_parser_delete(parser);
+    free(cleaned);
+    return program;
+}
+
 CioptNode *ts_parse_c(const char *source, const char *filename)
 {
     (void)filename;
-
-    if (!source) return NULL;
-
-    /* Create parser */
-    TSParser *parser = ts_parser_new();
-    if (!parser) return NULL;
-
-    /* Set the C language */
-    ts_parser_set_language(parser, tree_sitter_c());
-
-    /* Parse the source */
-    TSTree *tree = ts_parser_parse_string(parser, NULL, source, strlen(source));
-    if (!tree) {
-        ts_parser_delete(parser);
-        return NULL;
-    }
-
-    /* Get root node */
-    TSNode root = ts_tree_root_node(tree);
-
-    /* Walk the CST and build our AST */
-    CioptNode *program = ciopt_node_create(CIOPT_NODE_PROGRAM, 1);
-    if (!program) {
-        ts_tree_delete(tree);
-        ts_parser_delete(parser);
-        return NULL;
-    }
-
-    /* Walk top-level children */
-    uint32_t child_count = ts_node_named_child_count(root);
-    for (uint32_t i = 0; i < child_count; i++) {
-        TSNode child = ts_node_named_child(root, i);
-        CioptNode *child_node = _walk_ts_node(child, source);
-        if (child_node) {
-            ciopt_node_list_add(&program->data.block.stmts, child_node);
-        }
-    }
-
-    /* Cleanup */
-    ts_tree_delete(tree);
-    ts_parser_delete(parser);
-
-    return program;
+    return source ? ts_parse_c_buffer(source, strlen(source), NULL) : NULL;
 }
 
 /* Get the Tree-sitter C language definition */
 const void *ts_c_language(void)
 {
     return tree_sitter_c();
-}
-
-/* =========================================================================
- * CST to AST conversion helpers
- * ========================================================================= */
-
-static const char *_ts_node_type(TSNode node)
-{
-    return ts_node_type(node);
-}
-
-static int _ts_start_line(TSNode node)
-{
-    TSPoint start = ts_node_start_point(node);
-    return (int)start.row + 1; /* Tree-sitter uses 0-based lines */
-}
-
-static int _ts_end_line(TSNode node)
-{
-    TSPoint end = ts_node_end_point(node);
-    return (int)end.row + 1;
-}
-
-static char *_ts_node_text(TSNode node, const char *source)
-{
-    uint32_t start = ts_node_start_byte(node);
-    uint32_t end = ts_node_end_byte(node);
-    size_t len = (size_t)(end - start);
-    char *text = (char *)malloc(len + 1);
-    if (!text) return NULL;
-    memcpy(text, source + start, len);
-    text[len] = '\0';
-    return text;
-}
-
-/* Walk a single TSNode and convert to CioptNode */
-static CioptNode *_walk_ts_node(TSNode node, const char *source)
-{
-    const char *type = _ts_node_type(node);
-    int lineno = _ts_start_line(node);
-    int end_lineno = _ts_end_line(node);
-
-    if (strcmp(type, "function_definition") == 0) {
-        CioptNode *func = ciopt_node_create(CIOPT_NODE_FUNCTION_DEF, lineno);
-        if (!func) return NULL;
-        func->end_lineno = end_lineno;
-
-        /* Extract function name from declarator */
-        TSNode declarator = ts_node_child_by_field_name(node, "declarator", 10);
-        if (!ts_node_is_null(declarator)) {
-            /* Walk down to get the function name */
-            TSNode name_node = ts_node_child_by_field_name(declarator, "declarator", 10);
-            if (!ts_node_is_null(name_node)) {
-                /* Check if name_node itself is an identifier */
-                if (strcmp(_ts_node_type(name_node), "identifier") == 0) {
-                    func->data.func_def.name = _ts_node_text(name_node, source);
-                } else {
-                    /* Search for identifier among children */
-                    uint32_t nchild = ts_node_named_child_count(name_node);
-                    for (uint32_t i = 0; i < nchild; i++) {
-                        TSNode child = ts_node_named_child(name_node, i);
-                        if (strcmp(_ts_node_type(child), "identifier") == 0) {
-                            func->data.func_def.name = _ts_node_text(child, source);
-                            break;
-                        }
-                    }
-                }
-            }
-            if (!func->data.func_def.name && strcmp(_ts_node_type(declarator), "identifier") == 0) {
-                func->data.func_def.name = _ts_node_text(declarator, source);
-            }
-            if (!func->data.func_def.name)
-                func->data.func_def.name = strdup("<anonymous>");
-        } else {
-            func->data.func_def.name = strdup("<anonymous>");
-        }
-
-        /* Walk body */
-        TSNode body = ts_node_child_by_field_name(node, "body", 4);
-        if (!ts_node_is_null(body)) {
-            func->data.func_def.body = _walk_ts_node(body, source);
-        }
-
-        return func;
-    }
-
-    if (strcmp(type, "declaration") == 0) {
-        /* Check if it's a function declaration vs variable declaration */
-        uint32_t nchild = ts_node_named_child_count(node);
-        for (uint32_t i = 0; i < nchild; i++) {
-            TSNode child = ts_node_named_child(node, i);
-            const char *child_type = _ts_node_type(child);
-            if (strcmp(child_type, "function_declarator") == 0) {
-                CioptNode *func = ciopt_node_create(CIOPT_NODE_FUNCTION_DECL, lineno);
-                if (!func) return NULL;
-                func->end_lineno = end_lineno;
-
-                uint32_t nc = ts_node_named_child_count(child);
-                for (uint32_t j = 0; j < nc; j++) {
-                    TSNode c = ts_node_named_child(child, j);
-                    if (strcmp(_ts_node_type(c), "identifier") == 0) {
-                        func->data.func_decl.name = _ts_node_text(c, source);
-                        break;
-                    }
-                }
-                if (!func->data.func_decl.name)
-                    func->data.func_decl.name = strdup("<unknown>");
-                return func;
-            }
-            if (strcmp(child_type, "init_declarator") == 0) {
-                return _walk_ts_node(child, source);
-            }
-        }
-        for (uint32_t i = 0; i < nchild; i++) {
-            TSNode child = ts_node_named_child(node, i);
-            if (strcmp(_ts_node_type(child), "identifier") == 0) {
-                CioptNode *vnode = ciopt_node_create(CIOPT_NODE_VARIABLE_DECL, lineno);
-                if (vnode) {
-                    vnode->end_lineno = end_lineno;
-                    vnode->data.var_decl.name = _ts_node_text(child, source);
-                    return vnode;
-                }
-            }
-        }
-        return NULL;
-    }
-
-    if (strcmp(type, "init_declarator") == 0) {
-        CioptNode *vnode = ciopt_node_create(CIOPT_NODE_VARIABLE_DECL, lineno);
-        if (!vnode) return NULL;
-        vnode->end_lineno = end_lineno;
-
-        TSNode decl = ts_node_child_by_field_name(node, "declarator", 10);
-        if (!ts_node_is_null(decl)) {
-            if (strcmp(_ts_node_type(decl), "identifier") == 0) {
-                vnode->data.var_decl.name = _ts_node_text(decl, source);
-            } else {
-                uint32_t nc = ts_node_named_child_count(decl);
-                for (uint32_t j = 0; j < nc; j++) {
-                    TSNode c = ts_node_named_child(decl, j);
-                    if (strcmp(_ts_node_type(c), "identifier") == 0) {
-                        vnode->data.var_decl.name = _ts_node_text(c, source);
-                        break;
-                    }
-                }
-            }
-        }
-
-        TSNode val = ts_node_child_by_field_name(node, "value", 5);
-        if (!ts_node_is_null(val)) {
-            vnode->data.var_decl.init = _walk_ts_node(val, source);
-        }
-
-        return vnode;
-    }
-
-    if (strcmp(type, "compound_statement") == 0) {
-        CioptNode *block = ciopt_node_create(CIOPT_NODE_BLOCK, lineno);
-        if (!block) return NULL;
-        block->end_lineno = end_lineno;
-
-        uint32_t nchild = ts_node_named_child_count(node);
-        for (uint32_t i = 0; i < nchild; i++) {
-            TSNode child = ts_node_named_child(node, i);
-            CioptNode *child_node = _walk_ts_node(child, source);
-            if (child_node) {
-                ciopt_node_list_add(&block->data.block.stmts, child_node);
-            }
-        }
-        return block;
-    }
-
-    if (strcmp(type, "else_clause") == 0) {
-        /* Unwrap else_clause to get the actual statement inside */
-        uint32_t nchild = ts_node_named_child_count(node);
-        for (uint32_t i = 0; i < nchild; i++) {
-            TSNode child = ts_node_named_child(node, i);
-            CioptNode *child_node = _walk_ts_node(child, source);
-            if (child_node) {
-                return child_node;
-            }
-        }
-        return NULL;
-    }
-
-    if (strcmp(type, "if_statement") == 0) {
-        CioptNode *if_node = ciopt_node_create(CIOPT_NODE_IF, lineno);
-        if (!if_node) return NULL;
-        if_node->end_lineno = end_lineno;
-
-        /* Condition */
-        TSNode cond = ts_node_child_by_field_name(node, "condition", 9);
-        if (!ts_node_is_null(cond)) {
-            if_node->data.if_stmt.condition = _walk_ts_node(cond, source);
-        }
-
-        /* Consequence */
-        TSNode consequence = ts_node_child_by_field_name(node, "consequence", 11);
-        if (!ts_node_is_null(consequence)) {
-            if_node->data.if_stmt.then_body = _walk_ts_node(consequence, source);
-        }
-
-        /* Alternative */
-        TSNode alternative = ts_node_child_by_field_name(node, "alternative", 11);
-        if (!ts_node_is_null(alternative)) {
-            if_node->data.if_stmt.else_body = _walk_ts_node(alternative, source);
-        }
-
-        return if_node;
-    }
-
-    if (strcmp(type, "for_statement") == 0) {
-        CioptNode *for_node = ciopt_node_create(CIOPT_NODE_FOR, lineno);
-        if (!for_node) return NULL;
-        for_node->end_lineno = end_lineno;
-
-        TSNode init = ts_node_child_by_field_name(node, "initializer", 11);
-        if (ts_node_is_null(init)) init = ts_node_child_by_field_name(node, "clause", 6);
-        if (!ts_node_is_null(init)) {
-            for_node->data.for_loop.init = _walk_ts_node(init, source);
-        }
-
-        TSNode cond = ts_node_child_by_field_name(node, "condition", 9);
-        if (!ts_node_is_null(cond)) {
-            for_node->data.for_loop.condition = _walk_ts_node(cond, source);
-        }
-
-        TSNode update = ts_node_child_by_field_name(node, "update", 6);
-        if (!ts_node_is_null(update)) {
-            for_node->data.for_loop.update = _walk_ts_node(update, source);
-        }
-
-        TSNode body = ts_node_child_by_field_name(node, "body", 4);
-        if (!ts_node_is_null(body)) {
-            for_node->data.for_loop.body = _walk_ts_node(body, source);
-        }
-
-        return for_node;
-    }
-
-    if (strcmp(type, "while_statement") == 0) {
-        CioptNode *while_node = ciopt_node_create(CIOPT_NODE_WHILE, lineno);
-        if (!while_node) return NULL;
-        while_node->end_lineno = end_lineno;
-
-        TSNode cond = ts_node_child_by_field_name(node, "condition", 9);
-        if (!ts_node_is_null(cond)) {
-            while_node->data.loop.condition = _walk_ts_node(cond, source);
-        }
-
-        TSNode body = ts_node_child_by_field_name(node, "body", 4);
-        if (!ts_node_is_null(body)) {
-            while_node->data.loop.body = _walk_ts_node(body, source);
-        }
-
-        return while_node;
-    }
-
-    if (strcmp(type, "do_statement") == 0) {
-        CioptNode *do_node = ciopt_node_create(CIOPT_NODE_DO_WHILE, lineno);
-        if (!do_node) return NULL;
-        do_node->end_lineno = end_lineno;
-
-        TSNode cond = ts_node_child_by_field_name(node, "condition", 9);
-        if (!ts_node_is_null(cond)) {
-            do_node->data.loop.condition = _walk_ts_node(cond, source);
-        }
-
-        TSNode body = ts_node_child_by_field_name(node, "body", 4);
-        if (!ts_node_is_null(body)) {
-            do_node->data.loop.body = _walk_ts_node(body, source);
-        }
-
-        return do_node;
-    }
-
-    if (strcmp(type, "return_statement") == 0) {
-        CioptNode *ret = ciopt_node_create(CIOPT_NODE_RETURN, lineno);
-        if (!ret) return NULL;
-        ret->end_lineno = end_lineno;
-
-        /* Get return value */
-        uint32_t nchild = ts_node_named_child_count(node);
-        for (uint32_t i = 0; i < nchild; i++) {
-            TSNode child = ts_node_named_child(node, i);
-            const char *ct = _ts_node_type(child);
-            if (strcmp(ct, "identifier") == 0 || strcmp(ct, "call_expression") == 0 ||
-                strcmp(ct, "number_literal") == 0 || strcmp(ct, "string_literal") == 0 ||
-                strcmp(ct, "binary_expression") == 0) {
-                ret->data.return_stmt.value = _walk_ts_node(child, source);
-                break;
-            }
-        }
-
-        return ret;
-    }
-
-    if (strcmp(type, "break_statement") == 0) {
-        CioptNode *brk = ciopt_node_create(CIOPT_NODE_BREAK, lineno);
-        if (brk) brk->end_lineno = end_lineno;
-        return brk;
-    }
-
-    if (strcmp(type, "continue_statement") == 0) {
-        CioptNode *cont = ciopt_node_create(CIOPT_NODE_CONTINUE, lineno);
-        if (cont) cont->end_lineno = end_lineno;
-        return cont;
-    }
-
-    if (strcmp(type, "expression_statement") == 0) {
-        CioptNode *expr_stmt = ciopt_node_create(CIOPT_NODE_EXPR_STMT, lineno);
-        if (!expr_stmt) return NULL;
-        expr_stmt->end_lineno = end_lineno;
-
-        uint32_t nchild = ts_node_named_child_count(node);
-        for (uint32_t i = 0; i < nchild; i++) {
-            TSNode child = ts_node_named_child(node, i);
-            CioptNode *expr = _walk_ts_node(child, source);
-            if (expr) {
-                expr_stmt->data.expr_stmt.expr = expr;
-                break;
-            }
-        }
-
-        return expr_stmt;
-    }
-
-    if (strcmp(type, "call_expression") == 0) {
-        CioptNode *call = ciopt_node_create(CIOPT_NODE_CALL, lineno);
-        if (!call) return NULL;
-        call->end_lineno = end_lineno;
-
-        /* Function name */
-        TSNode func = ts_node_child_by_field_name(node, "function", 8);
-        if (!ts_node_is_null(func)) {
-            call->data.call.name = _ts_node_text(func, source);
-        }
-
-        /* Arguments */
-        TSNode args = ts_node_child_by_field_name(node, "arguments", 9);
-        if (!ts_node_is_null(args)) {
-            uint32_t nargs = ts_node_named_child_count(args);
-            for (uint32_t i = 0; i < nargs; i++) {
-                TSNode arg = ts_node_named_child(args, i);
-                CioptNode *arg_node = _walk_ts_node(arg, source);
-                if (arg_node) {
-                    ciopt_node_list_add(&call->data.call.args, arg_node);
-                }
-            }
-        }
-
-        return call;
-    }
-
-    if (strcmp(type, "identifier") == 0) {
-        CioptNode *id = ciopt_node_create(CIOPT_NODE_IDENTIFIER, lineno);
-        if (!id) return NULL;
-        id->end_lineno = end_lineno;
-        id->data.identifier.name = _ts_node_text(node, source);
-        return id;
-    }
-
-    if (strcmp(type, "number_literal") == 0) {
-        char *text = _ts_node_text(node, source);
-        if (!text) return NULL;
-
-        CioptNode *num = ciopt_node_create(CIOPT_NODE_INT_LITERAL, lineno);
-        if (!num) { free(text); return NULL; }
-        num->end_lineno = end_lineno;
-        num->data.int_literal.value = strtoll(text, NULL, 0);
-        free(text);
-        return num;
-    }
-
-    if (strcmp(type, "string_literal") == 0) {
-        CioptNode *str = ciopt_node_create(CIOPT_NODE_STRING_LITERAL, lineno);
-        if (!str) return NULL;
-        str->end_lineno = end_lineno;
-        str->data.string_literal.value = _ts_node_text(node, source);
-        return str;
-    }
-
-    if (strcmp(type, "binary_expression") == 0) {
-        CioptNode *bin = ciopt_node_create(CIOPT_NODE_BINARY_OP, lineno);
-        if (!bin) return NULL;
-        bin->end_lineno = end_lineno;
-
-        /* Left */
-        TSNode left = ts_node_child_by_field_name(node, "left", 4);
-        if (!ts_node_is_null(left))
-            bin->data.binary_op.left = _walk_ts_node(left, source);
-
-        /* Right */
-        TSNode right = ts_node_child_by_field_name(node, "right", 5);
-        if (!ts_node_is_null(right))
-            bin->data.binary_op.right = _walk_ts_node(right, source);
-
-        /* Operator */
-        TSNode op_node = ts_node_child_by_field_name(node, "operator", 8);
-        if (!ts_node_is_null(op_node)) {
-            bin->data.binary_op.op = _ts_node_text(op_node, source);
-        }
-
-        return bin;
-    }
-
-    if (strcmp(type, "update_expression") == 0) {
-        CioptNode *unary = ciopt_node_create(CIOPT_NODE_UNARY_OP, lineno);
-        if (!unary) return NULL;
-        unary->end_lineno = end_lineno;
-
-        TSNode operand = ts_node_child_by_field_name(node, "argument", 8);
-        if (ts_node_is_null(operand) && ts_node_named_child_count(node) > 0)
-            operand = ts_node_named_child(node, 0);
-
-        if (!ts_node_is_null(operand))
-            unary->data.unary_op.operand = _walk_ts_node(operand, source);
-
-        uint32_t total = ts_node_child_count(node);
-        for (uint32_t i = 0; i < total; i++) {
-            TSNode c = ts_node_child(node, i);
-            const char *ct = _ts_node_type(c);
-            if (strcmp(ct, "++") == 0 || strcmp(ct, "--") == 0) {
-                unary->data.unary_op.op = strdup(ct);
-                break;
-            }
-        }
-        if (!unary->data.unary_op.op) unary->data.unary_op.op = strdup("++");
-        return unary;
-    }
-
-    if (strcmp(type, "parenthesized_expression") == 0) {
-        uint32_t nchild = ts_node_named_child_count(node);
-        for (uint32_t i = 0; i < nchild; i++) {
-            TSNode child = ts_node_named_child(node, i);
-            CioptNode *cnode = _walk_ts_node(child, source);
-            if (cnode) return cnode;
-        }
-        return NULL;
-    }
-
-    if (strcmp(type, "assignment_expression") == 0) {
-        CioptNode *assign = ciopt_node_create(CIOPT_NODE_ASSIGNMENT, lineno);
-        if (!assign) return NULL;
-        assign->end_lineno = end_lineno;
-
-        TSNode left = ts_node_child_by_field_name(node, "left", 4);
-        if (!ts_node_is_null(left))
-            assign->data.assignment.target = _walk_ts_node(left, source);
-
-        TSNode right = ts_node_child_by_field_name(node, "right", 5);
-        if (!ts_node_is_null(right))
-            assign->data.assignment.value = _walk_ts_node(right, source);
-
-        TSNode op_node = ts_node_child_by_field_name(node, "operator", 8);
-        if (!ts_node_is_null(op_node)) {
-            assign->data.assignment.op = _ts_node_text(op_node, source);
-        }
-
-        return assign;
-    }
-
-    if (strcmp(type, "unary_expression") == 0) {
-        CioptNode *unary = ciopt_node_create(CIOPT_NODE_UNARY_OP, lineno);
-        if (!unary) return NULL;
-        unary->end_lineno = end_lineno;
-
-        TSNode operand = ts_node_child_by_field_name(node, "argument", 8);
-        if (ts_node_is_null(operand))
-            operand = ts_node_named_child(node, 0);
-
-        if (!ts_node_is_null(operand))
-            unary->data.unary_op.operand = _walk_ts_node(operand, source);
-
-        return unary;
-    }
-
-    if (strcmp(type, "subscript_expression") == 0) {
-        CioptNode *sub = ciopt_node_create(CIOPT_NODE_SUBSCRIPT, lineno);
-        if (!sub) return NULL;
-        sub->end_lineno = end_lineno;
-
-        TSNode obj = ts_node_child_by_field_name(node, "object", 6);
-        if (!ts_node_is_null(obj))
-            sub->data.subscript.object = _walk_ts_node(obj, source);
-
-        TSNode idx = ts_node_child_by_field_name(node, "index", 5);
-        if (!ts_node_is_null(idx))
-            sub->data.subscript.index = _walk_ts_node(idx, source);
-
-        return sub;
-    }
-
-    if (strcmp(type, "field_expression") == 0) {
-        CioptNode *member = ciopt_node_create(CIOPT_NODE_MEMBER_ACCESS, lineno);
-        if (!member) return NULL;
-        member->end_lineno = end_lineno;
-
-        TSNode obj = ts_node_child_by_field_name(node, "object", 6);
-        if (!ts_node_is_null(obj))
-            member->data.member_access.object = _walk_ts_node(obj, source);
-
-        TSNode field = ts_node_child_by_field_name(node, "field", 5);
-        if (!ts_node_is_null(field))
-            member->data.member_access.member = _ts_node_text(field, source);
-
-        member->data.member_access.arrow = false;
-        return member;
-    }
-
-    if (strcmp(type, "pointer_expression") == 0) {
-        CioptNode *unary = ciopt_node_create(CIOPT_NODE_UNARY_OP, lineno);
-        if (!unary) return NULL;
-        unary->end_lineno = end_lineno;
-        unary->data.unary_op.op = "*";
-        unary->data.unary_op.prefix = true;
-
-        TSNode arg = ts_node_named_child(node, 0);
-        if (!ts_node_is_null(arg))
-            unary->data.unary_op.operand = _walk_ts_node(arg, source);
-
-        return unary;
-    }
-
-    /* Skip other node types for now */
-    return NULL;
 }

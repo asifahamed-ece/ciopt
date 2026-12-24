@@ -7,8 +7,6 @@
 #include "../src/ciopt/parser/ts_parser.h"
 #include "../src/ciopt/parser/ast.h"
 #include "../src/ciopt/analyzer/complexity_estimator.h"
-#include "../src/ciopt/analyzer/loop_detector.h"
-#include "../src/ciopt/analyzer/recursion_detector.h"
 #include "../src/ciopt/reporting/report.h"
 #include "../src/ciopt/reporting/json_reporter.h"
 #include "../src/ciopt/reporting/html_reporter.h"

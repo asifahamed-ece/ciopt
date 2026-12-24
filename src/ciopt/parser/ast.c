@@ -65,6 +65,9 @@ static void _free_string_fields(CioptNode *node)
         case CIOPT_NODE_LABEL:
             free(node->data.label.name);
             break;
+        case CIOPT_NODE_CALL:
+            free(node->data.call.name);
+            break;
         case CIOPT_NODE_IDENTIFIER:
             free(node->data.identifier.name);
             break;
@@ -88,110 +91,127 @@ static void _free_string_fields(CioptNode *node)
     }
 }
 
-static void _free_node_list(CioptNodeList *list)
+static CioptNodeList *_child_list(CioptNode *node)
 {
-    if (!list) return;
-    for (size_t i = 0; i < list->count; i++)
-        ciopt_node_free(list->nodes[i]);
-    free(list->nodes);
+    switch (node->type) {
+        case CIOPT_NODE_PROGRAM:
+        case CIOPT_NODE_BLOCK:
+        case CIOPT_NODE_PARAM_LIST:  return &node->data.block.stmts;
+        case CIOPT_NODE_STRUCT_DECL: return &node->data.struct_decl.members;
+        case CIOPT_NODE_CALL:        return &node->data.call.args;
+        case CIOPT_NODE_COMMA:       return &node->data.comma.exprs;
+        default:                     return NULL;
+    }
+}
+
+void ciopt_node_visit_children(const CioptNode *node, CioptVisitor visit, void *ctx)
+{
+    if (!node || !visit) return;
+
+    CioptNode *child[4] = { NULL, NULL, NULL, NULL };
+    switch (node->type) {
+        case CIOPT_NODE_FUNCTION_DEF:
+            child[0] = node->data.func_def.return_type;
+            child[1] = node->data.func_def.params;
+            child[2] = node->data.func_def.body;
+            break;
+        case CIOPT_NODE_FUNCTION_DECL:
+            child[0] = node->data.func_decl.params;
+            child[1] = node->data.func_decl.body;
+            break;
+        case CIOPT_NODE_VARIABLE_DECL:
+            child[0] = node->data.var_decl.type;
+            child[1] = node->data.var_decl.init;
+            break;
+        case CIOPT_NODE_IF:
+            child[0] = node->data.if_stmt.condition;
+            child[1] = node->data.if_stmt.then_body;
+            child[2] = node->data.if_stmt.else_body;
+            break;
+        case CIOPT_NODE_SWITCH:
+            child[0] = node->data.switch_stmt.value;
+            child[1] = node->data.switch_stmt.body;
+            break;
+        case CIOPT_NODE_CASE:
+            child[0] = node->data.case_stmt.value;
+            child[1] = node->data.case_stmt.body;
+            break;
+        case CIOPT_NODE_LABEL:
+            child[0] = node->data.label.body;
+            break;
+        case CIOPT_NODE_FOR:
+            child[0] = node->data.for_loop.init;
+            child[1] = node->data.for_loop.condition;
+            child[2] = node->data.for_loop.body;
+            child[3] = node->data.for_loop.update;
+            break;
+        case CIOPT_NODE_WHILE:
+            child[0] = node->data.loop.condition;
+            child[1] = node->data.loop.body;
+            break;
+        case CIOPT_NODE_DO_WHILE:
+            child[0] = node->data.loop.body;
+            child[1] = node->data.loop.condition;
+            break;
+        case CIOPT_NODE_RETURN:
+            child[0] = node->data.return_stmt.value;
+            break;
+        case CIOPT_NODE_EXPR_STMT:
+            child[0] = node->data.expr_stmt.expr;
+            break;
+        case CIOPT_NODE_BINARY_OP:
+            child[0] = node->data.binary_op.left;
+            child[1] = node->data.binary_op.right;
+            break;
+        case CIOPT_NODE_UNARY_OP:
+            child[0] = node->data.unary_op.operand;
+            break;
+        case CIOPT_NODE_CALL:
+            child[0] = node->data.call.callee;
+            break;
+        case CIOPT_NODE_SUBSCRIPT:
+            child[0] = node->data.subscript.object;
+            child[1] = node->data.subscript.index;
+            break;
+        case CIOPT_NODE_MEMBER_ACCESS:
+            child[0] = node->data.member_access.object;
+            break;
+        case CIOPT_NODE_ASSIGNMENT:
+            child[0] = node->data.assignment.target;
+            child[1] = node->data.assignment.value;
+            break;
+        case CIOPT_NODE_TERNARY:
+            child[0] = node->data.ternary.condition;
+            child[1] = node->data.ternary.then_expr;
+            child[2] = node->data.ternary.else_expr;
+            break;
+        case CIOPT_NODE_CAST:
+            child[0] = node->data.cast.type;
+            child[1] = node->data.cast.expr;
+            break;
+        default:
+            break;
+    }
+    for (size_t i = 0; i < 4; i++)
+        if (child[i]) visit(child[i], ctx);
+
+    const CioptNodeList *list = _child_list((CioptNode *)node);
+    for (size_t i = 0; list && i < list->count; i++)
+        if (list->nodes[i]) visit(list->nodes[i], ctx);
+}
+
+static void _free_visitor(CioptNode *child, void *ctx)
+{
+    (void)ctx;
+    ciopt_node_free(child);
 }
 
 void ciopt_node_free(CioptNode *node)
 {
     if (!node) return;
-
-    /* Recursively free children based on node type */
-    switch (node->type) {
-        case CIOPT_NODE_FUNCTION_DEF:
-            ciopt_node_free(node->data.func_def.body);
-            ciopt_node_free(node->data.func_def.params);
-            ciopt_node_free(node->data.func_def.return_type);
-            break;
-        case CIOPT_NODE_FUNCTION_DECL:
-            ciopt_node_free(node->data.func_decl.body);
-            ciopt_node_free(node->data.func_decl.params);
-            break;
-        case CIOPT_NODE_VARIABLE_DECL:
-            ciopt_node_free(node->data.var_decl.type);
-            ciopt_node_free(node->data.var_decl.init);
-            break;
-        case CIOPT_NODE_STRUCT_DECL:
-            _free_node_list(&node->data.struct_decl.members);
-            break;
-        case CIOPT_NODE_BLOCK:
-            _free_node_list(&node->data.block.stmts);
-            break;
-        case CIOPT_NODE_IF:
-            ciopt_node_free(node->data.if_stmt.condition);
-            ciopt_node_free(node->data.if_stmt.then_body);
-            ciopt_node_free(node->data.if_stmt.else_body);
-            break;
-        case CIOPT_NODE_SWITCH:
-            ciopt_node_free(node->data.switch_stmt.value);
-            ciopt_node_free(node->data.switch_stmt.body);
-            break;
-        case CIOPT_NODE_CASE:
-            ciopt_node_free(node->data.case_stmt.value);
-            ciopt_node_free(node->data.case_stmt.body);
-            break;
-        case CIOPT_NODE_FOR:
-            ciopt_node_free(node->data.for_loop.init);
-            ciopt_node_free(node->data.for_loop.condition);
-            ciopt_node_free(node->data.for_loop.update);
-            ciopt_node_free(node->data.for_loop.body);
-            break;
-        case CIOPT_NODE_WHILE:
-        case CIOPT_NODE_DO_WHILE:
-            ciopt_node_free(node->data.loop.condition);
-            ciopt_node_free(node->data.loop.body);
-            break;
-        case CIOPT_NODE_RETURN:
-            ciopt_node_free(node->data.return_stmt.value);
-            break;
-        case CIOPT_NODE_EXPR_STMT:
-            ciopt_node_free(node->data.expr_stmt.expr);
-            break;
-        case CIOPT_NODE_BINARY_OP:
-            ciopt_node_free(node->data.binary_op.left);
-            ciopt_node_free(node->data.binary_op.right);
-            break;
-        case CIOPT_NODE_UNARY_OP:
-            ciopt_node_free(node->data.unary_op.operand);
-            break;
-        case CIOPT_NODE_CALL:
-            _free_node_list(&node->data.call.args);
-            ciopt_node_free(node->data.call.callee);
-            break;
-        case CIOPT_NODE_SUBSCRIPT:
-            ciopt_node_free(node->data.subscript.object);
-            ciopt_node_free(node->data.subscript.index);
-            break;
-        case CIOPT_NODE_MEMBER_ACCESS:
-            ciopt_node_free(node->data.member_access.object);
-            break;
-        case CIOPT_NODE_ASSIGNMENT:
-            ciopt_node_free(node->data.assignment.target);
-            ciopt_node_free(node->data.assignment.value);
-            break;
-        case CIOPT_NODE_TERNARY:
-            ciopt_node_free(node->data.ternary.condition);
-            ciopt_node_free(node->data.ternary.then_expr);
-            ciopt_node_free(node->data.ternary.else_expr);
-            break;
-        case CIOPT_NODE_CAST:
-            ciopt_node_free(node->data.cast.expr);
-            ciopt_node_free(node->data.cast.type);
-            break;
-        case CIOPT_NODE_COMMA:
-            _free_node_list(&node->data.comma.exprs);
-            break;
-        case CIOPT_NODE_PARAM_LIST:
-            _free_node_list(&node->data.block.stmts); /* reuse stmts list */
-            break;
-        default:
-            break;
-    }
-
+    ciopt_node_visit_children(node, _free_visitor, NULL);
+    CioptNodeList *list = _child_list(node);
+    if (list) free(list->nodes);
     _free_string_fields(node);
     free(node);
 }
