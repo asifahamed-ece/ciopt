@@ -130,7 +130,7 @@ cmake -B build-cmake -DCMAKE_BUILD_TYPE=Release
 cmake --build build-cmake
 ```
 
-CiOpt is developed on Linux. The Makefile and sources also have Windows (MinGW-w64) support.
+Every change is built and tested on Linux, macOS and Windows (MinGW-w64).
 
 ---
 
