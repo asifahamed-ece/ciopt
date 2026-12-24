@@ -65,7 +65,7 @@ else
 endif
 
 # Compiler flags
-CFLAGS := -std=c11 -Wall -Wextra -Wpedantic
+CFLAGS := -std=c11 -Wall -Wextra -Wpedantic -MMD -MP
 CFLAGS += -I$(SRCDIR) $(TS_INCLUDE)
 CFLAGS += -D_POSIX_C_SOURCE=200809L
 CFLAGS += -D_DEFAULT_SOURCE
@@ -75,7 +75,7 @@ CFLAGS += -DHAVE_TREE_SITTER=1
 RELEASE_CFLAGS := -O2 -DNDEBUG
 
 # Debug flags
-DEBUG_CFLAGS := -O0 -g3 -DCIOPT_DEBUG
+DEBUG_CFLAGS := -O1 -g3 -DCIOPT_DEBUG -fsanitize=address,undefined -fno-omit-frame-pointer
 
 # Default build: release
 CFLAGS += $(RELEASE_CFLAGS)
@@ -96,17 +96,18 @@ test: dirs $(BUILDDIR)/tests/test_vector$(EXE) $(BUILDDIR)/tests/test_analyzer$(
 	$(RUN_TEST_ANALYZER)
 
 $(BUILDDIR)/tests/test_vector$(EXE): $(ROOTDIR)/tests/test_vector.c $(BUILDDIR)/ciopt/utils/vector.o
-	$(CC) $(CFLAGS) $^ -o $@
+	$(CC) $(CFLAGS) $(filter %.c %.o,$^) -o $@
 
 $(BUILDDIR)/tests/test_analyzer$(EXE): $(ROOTDIR)/tests/test_analyzer.c $(CIOPT_OBJS) $(TS_OBJ) $(TS_C_OBJ)
-	$(CC) $(CFLAGS) $^ -o $@
+	$(CC) $(CFLAGS) $(filter %.c %.o,$^) -o $@
 
 # Create build directories
 dirs:
 	$(DIRS_CMD)
 
 # Build rules
-$(BUILDDIR)/%.o: $(SRCDIR)/%.c
+# Depending on the Makefile rebuilds objects left over from an older version
+$(BUILDDIR)/%.o: $(SRCDIR)/%.c Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # Tree-sitter library
@@ -117,11 +118,11 @@ $(TS_OBJ): $(TS_SRC)
 $(TS_C_OBJ): $(TS_C_SRC)
 	$(CC) $(CFLAGS) -I$(TS_C_DIR)/src -c $< -o $@
 
-$(CLI_OBJ): $(CLI_SRC)
+$(CLI_OBJ): $(CLI_SRC) Makefile
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(CLI_BIN)$(EXE): $(CIOPT_OBJS) $(TS_OBJ) $(TS_C_OBJ) $(CLI_OBJ)
-	$(CC) $(CFLAGS) $^ -o $@
+	$(CC) $(CFLAGS) $(filter %.c %.o,$^) -o $@
 
 clean:
 	$(CLEAN_CMD)

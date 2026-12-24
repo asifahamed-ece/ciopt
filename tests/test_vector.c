@@ -1,6 +1,10 @@
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../src/ciopt/utils/hashmap.h"
+#include "../src/ciopt/utils/string_builder.h"
 #include "../src/ciopt/utils/vector.h"
 
 static int tests_passed = 0;
@@ -85,6 +89,44 @@ int main(void)
 
     /* Cleanup */
     vector_free(v, NULL);
+
+    /* A vector shrunk to nothing can grow again */
+    v = vector_create(sizeof(int), 0);
+    int value = 7;
+    TEST("shrink empty vector", vector_shrink_to_fit(v) == 0);
+    TEST("push after shrinking to nothing", vector_push(v, &value) == 0 &&
+         *(int *)vector_get(v, 0) == 7);
+    TEST("impossible reserve is refused", vector_reserve(v, SIZE_MAX / 2) != 0);
+    vector_free(v, NULL);
+
+    /* Putting a key back after a removal must not create a second copy */
+    HashMap *map = hashmap_create(16);
+    char key[16];
+    int one = 1, two = 2;
+    for (int i = 0; i < 11; i++) { snprintf(key, sizeof(key), "k%d", i); hashmap_put(map, key, &one); }
+    bool stale = false;
+    for (int gone = 0; gone < 11; gone++) {
+        snprintf(key, sizeof(key), "k%d", gone);
+        hashmap_remove(map, key, NULL);
+        for (int i = 0; i < 11; i++) {
+            if (i == gone) continue;
+            snprintf(key, sizeof(key), "k%d", i);
+            hashmap_put(map, key, &two);
+            hashmap_remove(map, key, NULL);
+            if (hashmap_contains(map, key)) stale = true;
+            hashmap_put(map, key, &one);
+        }
+        snprintf(key, sizeof(key), "k%d", gone);
+        hashmap_put(map, key, &one);
+    }
+    TEST("no stale hashmap entries", !stale);
+    hashmap_put(map, "null", NULL);
+    TEST("key with a NULL value is found", hashmap_contains(map, "null"));
+    hashmap_free(map, NULL);
+
+    StringBuilder *sb = sb_create();
+    TEST("impossible string size is refused", sb_reserve(sb, SIZE_MAX / 2 + 2) != 0);
+    sb_free(sb, NULL);
 
     printf("\n=== Results: %d passed, %d failed ===\n",
            tests_passed, tests_failed);

@@ -1,10 +1,13 @@
 # --- Main Project Ignores ---
 build/
+build-debug/
 *.o
 *.a
 *.so
-ciopt
-ciopt.exe
+/ciopt
+/ciopt.exe
+/ciopt-debug
+ciopt_report.html
 
 # --- VS Code Extension Ignores ---
 *.vsix

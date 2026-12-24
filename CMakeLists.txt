@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.12)
-project(ciopt VERSION 0.1.0 LANGUAGES C)
+project(ciopt VERSION 0.2.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -64,3 +64,10 @@ add_test(NAME test_vector COMMAND test_vector)
 add_executable(test_analyzer tests/test_analyzer.c)
 target_link_libraries(test_analyzer PRIVATE ciopt_core)
 add_test(NAME test_analyzer COMMAND test_analyzer)
+
+# Check the program itself: right answers, exit codes and file handling
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_FOUND)
+    add_test(NAME corpus COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/tests/run_corpus.py $<TARGET_FILE:ciopt>)
+    add_test(NAME cli COMMAND Python3::Interpreter ${CMAKE_SOURCE_DIR}/tests/run_cli.py $<TARGET_FILE:ciopt>)
+endif()
