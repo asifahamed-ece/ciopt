@@ -4,6 +4,13 @@ All notable changes to the "ciopt-core" extension will be documented in this fil
 
 Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how to structure this file.
 
+## [0.1.1] - 2026-12-25
+
+### Changed
+
+- The extension is now listed as **CiOpt: C Complexity Analyzer**, with a clearer description and tags. The command name is the same
+- Shorter README and smaller images
+
 ## [0.1.0] - 2026-12-24
 
 ### Fixed

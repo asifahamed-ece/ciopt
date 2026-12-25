@@ -2,7 +2,7 @@
   "name": "ciopt-core",
   "displayName": "CiOpt: C Complexity Analyzer",
   "description": "Static analysis for C: see the Big-O complexity of every function, slow string and realloc loops, and unreachable code. Nothing is compiled or run.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "asifahamed-ece",
   "engines": {
     "vscode": "^1.125.0"
