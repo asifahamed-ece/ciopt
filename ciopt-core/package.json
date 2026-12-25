@@ -1,7 +1,7 @@
 {
   "name": "ciopt-core",
-  "displayName": "CiOpt-Core",
-  "description": "C code complexity analyzer using Tree-sitter",
+  "displayName": "CiOpt: C Complexity Analyzer",
+  "description": "Static analysis for C: see the Big-O complexity of every function, slow string and realloc loops, and unreachable code. Nothing is compiled or run.",
   "version": "0.1.0",
   "publisher": "asifahamed-ece",
   "engines": {
@@ -10,6 +10,26 @@
   "categories": [
     "Programming Languages",
     "Linters"
+  ],
+  "keywords": [
+    "c",
+    "c language",
+    "static analysis",
+    "static analyzer",
+    "big-o",
+    "time complexity",
+    "code complexity",
+    "complexity",
+    "algorithm",
+    "performance",
+    "optimization",
+    "code quality",
+    "linter",
+    "dead code",
+    "unreachable code",
+    "recursion",
+    "embedded c",
+    "firmware"
   ],
   "activationEvents": [],
   "main": "./out/extension.js",

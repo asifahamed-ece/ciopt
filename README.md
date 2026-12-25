@@ -56,13 +56,35 @@ void build_line(char *out, const char **words, int count)
 
 ### VS Code
 
-Search for **CiOpt-Core** in the Extensions panel, or [open it in the Marketplace](https://marketplace.visualstudio.com/items?itemName=asifahamed-ece.ciopt-core). Then right-click in a C file and choose **CiOpt-Core: Analyze This File**. See the [extension README](ciopt-core/README.md).
+Search for **CiOpt** in the Extensions panel, or [open it in the Marketplace](https://marketplace.visualstudio.com/items?itemName=asifahamed-ece.ciopt-core). Then right-click in a C file and choose **CiOpt-Core: Analyze This File**. See the [extension README](ciopt-core/README.md).
 
 <p align="center">
   <img src="ciopt-core/images/CiOpt_Warn_Suggestion.png" alt="CiOpt report in VS Code with the most serious functions first" width="75%" />
 </p>
 
 ### Command line
+
+Download the ready-made program for your system. There is nothing else to install.
+
+| System | Program |
+|---|---|
+| Linux, x64 | [ciopt-linux-x64](https://github.com/asifahamed-ece/ciopt/releases/latest/download/ciopt-linux-x64) |
+| Linux, ARM64 | [ciopt-linux-arm64](https://github.com/asifahamed-ece/ciopt/releases/latest/download/ciopt-linux-arm64) |
+| macOS, Apple Silicon | [ciopt-darwin-arm64](https://github.com/asifahamed-ece/ciopt/releases/latest/download/ciopt-darwin-arm64) |
+| macOS, Intel | [ciopt-darwin-x64](https://github.com/asifahamed-ece/ciopt/releases/latest/download/ciopt-darwin-x64) |
+| Windows, x64 | [ciopt-win32-x64.exe](https://github.com/asifahamed-ece/ciopt/releases/latest/download/ciopt-win32-x64.exe) |
+
+On Linux or macOS, make it runnable first. For example, on Linux x64:
+
+```bash
+curl -Lo ciopt https://github.com/asifahamed-ece/ciopt/releases/latest/download/ciopt-linux-x64
+chmod +x ciopt
+./ciopt analyze your_file.c -v
+```
+
+The programs are not signed by a registered developer, so Windows or macOS may warn you the first time you open one. You can check your download against [SHA256SUMS](https://github.com/asifahamed-ece/ciopt/releases/latest/download/SHA256SUMS), or build CiOpt yourself.
+
+### Build from source
 
 You need Git, GNU Make and a C11 compiler (GCC, Clang or MinGW-w64). Everything else is included.
 
