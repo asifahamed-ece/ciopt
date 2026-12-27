@@ -254,6 +254,7 @@ static void find_visit(CioptNode *node, void *ctx)
     NodeSearch *search = (NodeSearch *)ctx;
     const char *name = node->type == CIOPT_NODE_FUNCTION_DEF ? node->data.func_def.name
                      : node->type == CIOPT_NODE_VARIABLE_DECL ? node->data.var_decl.name
+                     : node->type == CIOPT_NODE_CALL ? node->data.call.name
                      : node->type == CIOPT_NODE_IDENTIFIER ? node->data.identifier.name : NULL;
     if (!search->found && node->type == search->type && name && strcmp(name, search->name) == 0)
         search->found = node;
@@ -334,6 +335,18 @@ static void test_function_flags(void)
     check_function("void __interrupt(irq(TMR0), base(8)) f(void) {}", true, false);
     check_function("void f(void) { __interrupt(1); __irq(); int __irq = 2; }", false, false);
 
+    check_function("void f(void) __irq { }", true, false);
+    check_function("void f(void) __interrupt { }", true, false);
+    check_function("static void f(void) __interrupt(1) { }", true, true);
+    check_function("void f(int a) IRAM_ATTR __interrupt(1) __irq { }", true, false);
+    check_function("void f(void) __irq; void f(void) { }", true, false);
+    check_function("void f(void) __interrupt(1); void f(void) { }", true, false);
+    check_function("int *f(void) __irq, *g(void); int *f(void) { }", true, false);
+    check_function("static ISR(f) {}", true, true);
+    check_function("static ISR(f, ISR_NOBLOCK) {}", true, true);
+    check_function("ISR(f, ISR_NOBLOCK) IRAM_ATTR {}", true, false);
+    check_function("ISR(f) FASTRUN {}", true, false);
+
     check_function("void IRAM_ATTR f(void) {}", false, false);
     check_function("RTC_IRAM_ATTR static void f(void) {}", false, true);
 }
@@ -368,6 +381,13 @@ static void test_variable_flags(void)
     check_variable("int __IO *x;", false, false);
     check_variable("int * __IO x;", true, false);
     check_variable("int * __IO *x;", false, false);
+    check_variable("static char x[4] DMA_ATTR;", false, true);
+    check_variable("char x[4] DMA_ATTR = {0};", false, false);
+    check_variable("static int x NOINIT_ATTR WORD_ALIGNED_ATTR = 1;", false, true);
+    check_variable("__IO int *y, x RTC_DATA_ATTR;", true, false);
+    check_variable("void FASTRUN (*x)(void);", false, false);
+    check_variable("char DMA_ATTR *x;", false, false);
+    check_variable("void (*x)(void) RTC_DATA_ATTR = 0;", false, false);
     check_variable("int * __IO y, *x;", false, false);
     check_variable("struct { __IO int y; } x;", false, false);
     check_variable("int y = (__IO int)3, x;", false, false);
@@ -399,6 +419,53 @@ static void test_function_names(void)
     ciopt_node_free(root);
 }
 
+/* Expect a node of a type and name in code that only looks like an annotation. */
+static void check_ordinary(const char *code, CioptNodeType type, const char *name)
+{
+    CioptNode *root = parse_clean(code);
+    const CioptNode *node = find_node(root, type, name);
+    TEST(code, node && (type != CIOPT_NODE_FUNCTION_DEF || !node->data.func_def.is_isr));
+    ciopt_node_free(root);
+}
+
+static void test_ordinary_names(void)
+{
+    check_ordinary("int *ISR(x) { return 0; }", CIOPT_NODE_FUNCTION_DEF, "ISR");
+    check_ordinary("static void FASTRUN(void) { }", CIOPT_NODE_FUNCTION_DEF, "FASTRUN");
+    check_ordinary("static int __ramfunc(int n) { return n; }", CIOPT_NODE_FUNCTION_DEF, "__ramfunc");
+    check_ordinary("static int FASTRUN;", CIOPT_NODE_VARIABLE_DECL, "FASTRUN");
+    check_ordinary("static uint8_t FASTRUN = 1;", CIOPT_NODE_VARIABLE_DECL, "FASTRUN");
+    check_ordinary("struct mode FASTRUN;", CIOPT_NODE_VARIABLE_DECL, "FASTRUN");
+    check_ordinary("int f(int FASTRUN) { return (char)FASTRUN; }", CIOPT_NODE_IDENTIFIER, "FASTRUN");
+    check_ordinary("int f(void) { return FASTRUN * g(3); }", CIOPT_NODE_IDENTIFIER, "FASTRUN");
+    check_ordinary("int f(void) { return x == FASTRUN * 2; }", CIOPT_NODE_IDENTIFIER, "FASTRUN");
+    check_ordinary("void f(void) { if (x) y = (int)FASTRUN; }", CIOPT_NODE_IDENTIFIER, "FASTRUN");
+    check_ordinary("int f(int __irq) { return __irq * g(3); }", CIOPT_NODE_IDENTIFIER, "__irq");
+    check_ordinary("void f(void) { if (x) y = (int)__irq; }", CIOPT_NODE_IDENTIFIER, "__irq");
+}
+
+static bool calls_interrupt(const char *statement)
+{
+    char code[128];
+    snprintf(code, sizeof(code), "int f(int n) { %s }", statement);
+    CioptNode *root = parse_clean(code);
+    NodeSearch search = { CIOPT_NODE_CALL, "__interrupt", NULL };
+    ciopt_node_visit_children(root, find_visit, &search);
+    ciopt_node_free(root);
+    return search.found != NULL;
+}
+
+static void test_ordinary_calls(void)
+{
+    TEST("call in a product", calls_interrupt("return __interrupt(n) * abs(1);"));
+    TEST("call after if", calls_interrupt("if (n) __interrupt(1);"));
+    TEST("call after else if", calls_interrupt("if (n) n++; else if (n > 1) __interrupt(1);"));
+    TEST("call after while", calls_interrupt("while (n--) __interrupt(n);"));
+    TEST("call after for", calls_interrupt("for (int i = 0; i < n; i++) __interrupt(n);"));
+    TEST("call after a cast", calls_interrupt("if (n) (void)__interrupt(1);"));
+    TEST("returned after a cast", calls_interrupt("if (n) n++; else return (int)__interrupt(1);"));
+}
+
 /* Input that ends in the middle of something. The buffer has no terminator, so
  * the sanitizers see any read past its end. */
 static void test_unfinished_input(void)
@@ -406,7 +473,7 @@ static void test_unfinished_input(void)
     static const char *const cases[] = {
         "", "/", "/*", "/* *", "//", "// \\", "\"", "\"\\", "'", "'\\", "\\", "\\\r", "#", "#define A \\",
         "#define A \\\r", "__IO", "__irq", "__irq void f", "__interrupt(", "__interrupt()",
-        "ISR", "ISR(", "ISR(a", "ISR(a,", "ISR(a, b", "ISR(a, b)", "ISR(a, b) {", "__attribute__",
+        "ISR", "ISR(", "ISR(a", "ISR(a,", "ISR(a, b", "ISR(a, b)", "ISR(a, b) {", "ISR(a) __irq", "void f() __irq", "int x FASTRUN", "__attribute__",
         "__attribute__((", "__attribute__((interrupt", "__attribute__((interrupt))", "__ASM", "1'",
         "#undef", "#undef \n", "enum { a", "void f(int a", "void f() __attribute__((interrupt)",
     };
@@ -439,6 +506,8 @@ int main(void)
     test_variable_flags();
     test_positions();
     test_function_names();
+    test_ordinary_names();
+    test_ordinary_calls();
     test_unfinished_input();
 
     printf("\n=== Summary: %d passed, %d failed ===\n", tests_passed, tests_failed);

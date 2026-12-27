@@ -8,26 +8,31 @@
  * thousands of unclosed parentheses from being scanned again and again. */
 #define MAX_LOOKAHEAD 256
 
-/* Annotations that are macros, and what is worth remembering of them */
-static const struct {
+/* Annotations that are macros, and what is worth remembering of them. Some
+ * of the names may well be used for something else. */
+static const struct Annotation {
     const char *name;
     unsigned kinds;
+    bool ambiguous;         /* blank only where an annotation can stand */
 } _annotations[] = {
     /* CMSIS */
-    { "__IO", MARK_VOLATILE }, { "__I", MARK_VOLATILE }, { "__O", MARK_VOLATILE },
-    { "__IM", MARK_VOLATILE }, { "__OM", MARK_VOLATILE }, { "__IOM", MARK_VOLATILE },
-    { "__STATIC_INLINE", MARK_STATIC }, { "__STATIC_FORCEINLINE", MARK_STATIC },
-    { "__WEAK", 0 }, { "__weak", 0 }, { "__PACKED", 0 }, { "__packed", 0 },
-    { "__RAM_FUNC", 0 }, { "__ramfunc", 0 }, { "FASTRUN", 0 },
+    { "__IO", MARK_VOLATILE, false }, { "__I", MARK_VOLATILE, false },
+    { "__O", MARK_VOLATILE, false }, { "__IM", MARK_VOLATILE, false },
+    { "__OM", MARK_VOLATILE, false }, { "__IOM", MARK_VOLATILE, false },
+    { "__STATIC_INLINE", MARK_STATIC, false }, { "__STATIC_FORCEINLINE", MARK_STATIC, false },
+    { "__WEAK", 0, false }, { "__weak", 0, false }, { "__PACKED", 0, false },
+    { "__packed", 0, false }, { "__RAM_FUNC", 0, false }, { "__ramfunc", 0, true },
+    { "FASTRUN", 0, true },
     /* ESP */
-    { "IRAM_ATTR", 0 }, { "DRAM_ATTR", 0 }, { "ICACHE_RAM_ATTR", 0 },
-    { "EXT_RAM_ATTR", 0 }, { "RTC_DATA_ATTR", 0 }, { "RTC_IRAM_ATTR", 0 },
-    { "RTC_NOINIT_ATTR", 0 }, { "NOINIT_ATTR", 0 }, { "DMA_ATTR", 0 },
-    { "WORD_ALIGNED_ATTR", 0 },
+    { "IRAM_ATTR", 0, false }, { "DRAM_ATTR", 0, false }, { "ICACHE_RAM_ATTR", 0, false },
+    { "EXT_RAM_ATTR", 0, true }, { "RTC_DATA_ATTR", 0, true }, { "RTC_IRAM_ATTR", 0, true },
+    { "RTC_NOINIT_ATTR", 0, true }, { "NOINIT_ATTR", 0, true }, { "DMA_ATTR", 0, true },
+    { "WORD_ALIGNED_ATTR", 0, true },
     /* Linux */
-    { "__init", 0 }, { "__exit", 0 }, { "__initdata", 0 }, { "__exitdata", 0 },
-    { "__user", 0 }, { "__iomem", 0 }, { "__force", 0 }, { "__always_inline", 0 },
-    { "__must_check", 0 }, { "__cold", 0 }, { "__percpu", 0 },
+    { "__init", 0, false }, { "__exit", 0, false }, { "__initdata", 0, false },
+    { "__exitdata", 0, false }, { "__user", 0, false }, { "__iomem", 0, false },
+    { "__force", 0, false }, { "__always_inline", 0, false }, { "__must_check", 0, false },
+    { "__cold", 0, false }, { "__percpu", 0, false },
 };
 
 static bool _is_word_char(char c)
@@ -112,8 +117,12 @@ typedef struct {
     char *source;
     size_t length;
     size_t position;        /* where the next token is looked for */
-    int previous;           /* kind of the last token that was not blanked */
     unsigned pending;       /* marks for the next token */
+    Token last, before;     /* the last two tokens that were not blanked */
+    int depth;              /* of parentheses */
+    bool in_params;         /* the outer parentheses hold the parameters of a declaration */
+    bool in_pointer;        /* or the `*name` of a function pointer */
+    bool after_params;      /* only annotations since those parameters */
 } Scanner;
 
 /* Length of a backslash and the line end after it, or 0. */
@@ -234,21 +243,112 @@ static Token _closing_paren(const Scanner *s, Token open)
     return (Token){ TOKEN_END, s->length, s->length };
 }
 
-/* Whether a type, a name and an opening parenthesis follow. Only then is
- * `__irq` an annotation instead of the name of something. */
+static const struct Annotation *_find_annotation(const Scanner *s, Token word)
+{
+    for (size_t i = 0; i < sizeof(_annotations) / sizeof(_annotations[0]); i++)
+        if (_token_is(s, word, _annotations[i].name)) return &_annotations[i];
+    return NULL;
+}
+
+/* The first token at or after position that is no annotation. */
+static Token _token_after_annotations(const Scanner *s, size_t position)
+{
+    static const char *const with_arguments[] = { "__interrupt", "__attribute__", "__attribute" };
+    Token token = _token_at(s, position);
+    for (int i = 0; i < 16; i++) {
+        bool arguments = _token_in(s, token, with_arguments, 3);
+        if (!arguments && !_token_is(s, token, "__irq") && !_find_annotation(s, token)) break;
+        token = _token_at(s, token.end);
+        if (!arguments || token.kind != '(') continue;
+        token = _closing_paren(s, token);
+        if (token.kind != TOKEN_END) token = _token_at(s, token.end);
+    }
+    return token;
+}
+
+/* Words that no declaration contains, so what follows is ordinary code */
+static bool _is_statement_word(const Scanner *s, Token token)
+{
+    static const char *const words[] = {
+        "if", "else", "for", "while", "do", "switch", "case", "return", "goto", "sizeof",
+    };
+    return _token_in(s, token, words, sizeof(words) / sizeof(words[0]));
+}
+
+static bool _is_storage_word(const Scanner *s, Token token)
+{
+    static const char *const words[] = { "static", "extern", "inline" };
+    return _token_in(s, token, words, sizeof(words) / sizeof(words[0]));
+}
+
+/* Words after which a declaration still needs a type or tag */
+static bool _is_incomplete_type(const Scanner *s, Token token)
+{
+    static const char *const words[] = {
+        "const", "volatile", "register", "typedef", "struct", "union", "enum",
+    };
+    return _is_storage_word(s, token) || _token_in(s, token, words, sizeof(words) / sizeof(words[0]));
+}
+
+static bool _is_type_word(const Scanner *s, Token token)
+{
+    static const char *const words[] = {
+        "void", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "bool",
+    };
+    return _is_incomplete_type(s, token) || _token_in(s, token, words, sizeof(words) / sizeof(words[0]));
+}
+
+static bool _is_plain_word(const Scanner *s, Token token)
+{
+    return token.kind == TOKEN_WORD && !_is_statement_word(s, token);
+}
+
+/* Whether the last two tokens are `type name` in front of a parenthesis. */
+static bool _names_function(const Scanner *s)
+{
+    return _is_plain_word(s, s->last) && (s->before.kind == '*' || _is_plain_word(s, s->before));
+}
+
+/* Whether the last two tokens end in a declared variable: `int x`, `*x`, `, x`.
+ * In `static uint8_t` or `unsigned int` the name is still to come. */
+static bool _names_variable(const Scanner *s)
+{
+    if (s->depth > 0 || !_is_plain_word(s, s->last) || _is_type_word(s, s->last)) return false;
+    return s->before.kind == '*' || s->before.kind == ',' ||
+           (_is_plain_word(s, s->before) && !_is_incomplete_type(s, s->before));
+}
+
+/* Whether a declaration can start or go on after the last token. */
+static bool _can_declare(const Scanner *s)
+{
+    if (s->last.kind == TOKEN_WORD) return !_is_statement_word(s, s->last);
+    return s->last.kind == TOKEN_END || strchr("#;{}*)]\"", s->last.kind) != NULL;
+}
+
+/* Whether what follows position ends a function header: a body, or in a
+ * prototype `;` or `,`. The latter also end `if (x) __interrupt(1);`. */
+static bool _header_ends_at(const Scanner *s, size_t position)
+{
+    int next = _token_after_annotations(s, position).kind;
+    if (next == '{') return s->last.kind == ')';
+    return (next == ';' || next == ',') && s->after_params;
+}
+
+/* Whether a type, a name and an opening parenthesis follow. */
 static bool _function_header_at(const Scanner *s, size_t position)
 {
-    bool any = false;
+    if (s->depth > 0 || !_can_declare(s)) return false;
     for (int i = 0; i < MAX_LOOKAHEAD; i++) {
         Token token = _token_at(s, position);
-        if (token.kind == TOKEN_WORD) any = true;
-        else if (token.kind != '*') return token.kind == '(' && any;
+        if (token.kind != TOKEN_WORD && (i == 0 || token.kind != '*'))
+            return token.kind == '(' && i > 0;
         position = token.end;
     }
     return false;
 }
 
-/* `__irq`, `__interrupt` and `__interrupt(priority)` before a function */
+/* `__irq`, `__interrupt` and `__interrupt(number)` before or after the header
+ * of a function. Anywhere else they are ordinary names. */
 static bool _take_interrupt_keyword(Scanner *s, Token word)
 {
     bool with_arguments = _token_is(s, word, "__interrupt");
@@ -260,7 +360,7 @@ static bool _take_interrupt_keyword(Scanner *s, Token word)
         if (close.kind == TOKEN_END) return false;
         end = close.end;
     }
-    if (!_function_header_at(s, end)) return false;
+    if (!_function_header_at(s, end) && !_header_ends_at(s, end)) return false;
     _blank(s->source, word.start, end);
     s->position = end;
     s->pending |= MARK_ISR;
@@ -268,23 +368,26 @@ static bool _take_interrupt_keyword(Scanner *s, Token word)
 }
 
 /* `ISR(vector, options...) {`. The parser understands `ISR(vector) {`, so only
- * the options are blanked. */
+ * the options and annotations are blanked. */
 static bool _take_isr_macro(Scanner *s, Token word)
 {
     if (!_token_is(s, word, "ISR") && !_token_is(s, word, "SIGNAL")) return false;
     /* `void ISR(int x) {` defines a function of that name */
-    if (s->previous == TOKEN_WORD || s->previous == '*') return false;
+    if (s->last.kind == '*') return false;
+    if (s->last.kind == TOKEN_WORD && !_is_storage_word(s, s->last)) return false;
     Token open = _token_at(s, word.end);
     if (open.kind != '(') return false;
     Token vector = _token_at(s, open.end);
-    if (vector.kind != TOKEN_WORD) return false;
+    if (vector.kind != TOKEN_WORD || _token_is(s, vector, "void")) return false;
     Token options = _token_at(s, vector.end);
     if (options.kind != ',' && options.kind != ')') return false;
     Token close = options.kind == ')' ? options : _closing_paren(s, open);
-    if (close.kind == TOKEN_END || _token_at(s, close.end).kind != '{') return false;
+    if (close.kind == TOKEN_END) return false;
+    Token body = _token_after_annotations(s, close.end);
+    if (body.kind != '{') return false;
     _blank(s->source, options.start, close.start);
-    s->position = close.end;
-    s->previous = ')';
+    _blank(s->source, close.end, body.start);
+    s->position = body.start;
     s->pending |= MARK_ISR;
     return true;
 }
@@ -309,7 +412,7 @@ static bool _take_attribute(Scanner *s, Token word)
         else if (depth == 2 && (before == '(' || before == ',') &&
                  _token_in(s, token, names, sizeof(names) / sizeof(names[0]))) {
             s->position = close.end;
-            s->previous = ')';
+            s->last = close;
             s->pending |= MARK_ISR;
             return true;
         }
@@ -317,16 +420,66 @@ static bool _take_attribute(Scanner *s, Token word)
     return false;
 }
 
+/* Whether an ambiguous name stands where only an annotation can. */
+static bool _is_annotation(const Scanner *s, Token word)
+{
+    Token next = _token_after_annotations(s, word.end);
+    bool after_type = _is_plain_word(s, s->last) && !_is_incomplete_type(s, s->last);
+    switch (next.kind) {
+        case TOKEN_WORD:
+            return _can_declare(s) || s->last.kind == '(' || s->last.kind == ',';
+        case '*':
+            return after_type;
+        case '(':           /* void FASTRUN (*pointer)(void) */
+            if (!after_type || _token_at(s, next.end).kind != '*') return false;
+            next = _closing_paren(s, next);
+            return next.kind == ')' && _token_at(s, next.end).kind == '(';
+        case '{':
+            return s->last.kind == ')';
+        case ';': case ',': case '=':
+            return s->after_params || s->last.kind == ']' || _names_variable(s);
+        default:
+            return false;
+    }
+}
+
 static bool _take_annotation(Scanner *s, Token word)
 {
-    for (size_t i = 0; i < sizeof(_annotations) / sizeof(_annotations[0]); i++) {
-        if (!_token_is(s, word, _annotations[i].name)) continue;
-        _blank(s->source, word.start, word.end);
-        s->position = word.end;
-        s->pending |= _annotations[i].kinds;
-        return true;
+    const struct Annotation *annotation = _find_annotation(s, word);
+    if (!annotation || (annotation->ambiguous && !_is_annotation(s, word))) return false;
+    _blank(s->source, word.start, word.end);
+    s->position = word.end;
+    s->pending |= annotation->kinds;
+    return true;
+}
+
+/* Keep track of where in a declaration the scanner is. */
+static void _pass_token(Scanner *s, Token token)
+{
+    static const char *const attribute[] = { "__attribute__", "__attribute" };
+    if (token.kind == '(') {
+        if (s->depth++ == 0) {
+            if (!_token_in(s, s->last, attribute, 2)) {
+                bool pointer = _is_plain_word(s, s->last) && _token_at(s, token.end).kind == '*';
+                s->in_params = _names_function(s) || (s->last.kind == ')' && s->in_pointer);
+                s->in_pointer = pointer;
+            } else {
+                s->in_params = s->after_params;
+            }
+            s->after_params = false;
+        }
+    } else if (token.kind == ')') {
+        if (s->depth > 0) s->depth--;
+        s->after_params = s->depth == 0 && s->in_params;
+    } else if (token.kind == ';' || token.kind == '{' || token.kind == '}') {
+        s->depth = 0;
+        s->in_params = s->in_pointer = s->after_params = false;
+    } else if (!_token_in(s, token, attribute, 2)) {
+        s->after_params = false;
     }
-    return false;
+    s->before = s->last;
+    s->last = token;
+    s->position = token.end;
 }
 
 static void _add_mark(SourceMarks *marks, size_t position, unsigned kinds)
@@ -349,7 +502,7 @@ static void _clean_annotations(char *source, size_t length, SourceMarks *marks)
         if (token.kind == TOKEN_END) return;
         if (token.kind == TOKEN_DIRECTIVE) {
             s.position = token.end;
-            s.previous = TOKEN_DIRECTIVE;
+            s.last = token;
             continue;
         }
         if (token.kind == TOKEN_WORD &&
@@ -361,8 +514,7 @@ static void _clean_annotations(char *source, size_t length, SourceMarks *marks)
             (_take_isr_macro(&s, token) || _take_attribute(&s, token)))
             continue;
         if (_token_is(&s, token, "__ASM")) memcpy(source + token.start, "__asm", 5);
-        s.position = token.end;
-        s.previous = token.kind;
+        _pass_token(&s, token);
     }
 }
 

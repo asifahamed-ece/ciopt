@@ -9,6 +9,7 @@
 // EXPECT other_block O(n) | an enumerator of another function
 // EXPECT prototype_only O(1) | the name is a parameter of cb, not of this function
 // EXPECT array_size O(n) | a local array of the same name is no constant
+// EXPECT after_for O(1) | the loop variable ends with its loop
 // PARSES
 enum { count = 8 };
 int total;
@@ -48,3 +49,10 @@ void declares(void) { enum { total = 3 }; }
 int other_block(int *a) { int s = 0; for (int i = 0; i < total; i++) s += a[i]; return s; }
 int prototype_only(int *a, int (*cb)(int count)) { int s = 0; for (int i = 0; i < count; i++) s += cb(a[i]); return s; }
 int array_size(char *t) { char count[80]; int s = 0; strcpy(count, t); for (int i = 0; count[i]; i++) s++; return s; }
+int after_for(int *a)
+{
+    int s = 0;
+    for (int count = 3; count > 0; count--) s += count;
+    for (int i = 0; i < count; i++) s += a[i];
+    return s;
+}

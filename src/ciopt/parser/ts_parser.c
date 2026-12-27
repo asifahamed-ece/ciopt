@@ -1,6 +1,7 @@
 #include "ts_parser.h"
 #include "source_cleaner.h"
 #include <ctype.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,13 +22,14 @@ typedef struct {
 } Name;
 
 typedef enum {
-    BINDING_MACRO,
-    BINDING_UNDEF,
-    BINDING_ENUMERATOR,
+    BINDING_CONSTANT,           /* a macro or enumerator */
+    BINDING_EARLY,              /* the same, from the start of the file to its definition */
+    BINDING_UNDEF,              /* hides the macro */
     BINDING_VARIABLE,           /* a parameter or local that may hide a constant */
 } BindingKind;
 
-/* What a name stands for from one byte of the source up to another */
+/* What a name stands for from one byte of the source up to another. Where
+ * several overlap, the last one to begin counts. */
 typedef struct {
     Name name;
     uint32_t begin, end;
@@ -79,6 +81,12 @@ static char *_text(Parser *ps, TSNode node)
     memcpy(text, ps->source + start, len);
     text[len] = '\0';
     return text;
+}
+
+static bool _is_conditional_group(TSNode node)
+{
+    return _is(node, "preproc_if") || _is(node, "preproc_ifdef") ||
+           _is(node, "preproc_elif") || _is(node, "preproc_elifdef");
 }
 
 static Name _name(Parser *ps, TSNode node)
@@ -228,11 +236,23 @@ static void _add_binding(Parser *ps, Binding binding)
     ps->bindings[ps->bindings_count++] = binding;
 }
 
+/* A constant for the whole file. Before its definition it is one as well: the
+ * definition may be a default for what a header or the command line sets. */
+static void _add_file_constant(Parser *ps, Binding binding)
+{
+    _add_binding(ps, binding);
+    binding.kind = BINDING_EARLY;
+    binding.begin = binding.end = 0;
+    _add_binding(ps, binding);
+}
+
 static int _compare_bindings(const void *a, const void *b)
 {
     const Binding *x = (const Binding *)a, *y = (const Binding *)b;
     int order = _compare_names(x->name, y->name);
-    return order ? order : (x->begin > y->begin) - (x->begin < y->begin);
+    if (order) return order;
+    if (x->begin != y->begin) return x->begin < y->begin ? -1 : 1;
+    return (x->value > y->value) - (x->value < y->value);
 }
 
 /* The exact value rarely matters, only that it is fixed. When it is not a
@@ -254,13 +274,14 @@ static void _collect_macro(Parser *ps, TSNode node)
     if (!comment) comment = strstr(value, "//");
     if (comment) *comment = '\0';
     if (_is_constant_text(value))
-        _add_binding(ps, (Binding){ .name = _name(ps, _field(node, "name")),
-                                    .begin = ts_node_start_byte(node), .end = FILE_SCOPE,
-                                    .kind = BINDING_MACRO, .value = _constant_value(value) });
+        _add_file_constant(ps, (Binding){ .name = _name(ps, _field(node, "name")),
+                                          .begin = ts_node_start_byte(node), .end = FILE_SCOPE,
+                                          .value = _constant_value(value) });
     free(value);
 }
 
-static void _collect_undef(Parser *ps, TSNode node)
+/* #undef counts up to branch_end, the end of the #if branch it is in. */
+static void _collect_undef(Parser *ps, TSNode node, uint32_t branch_end)
 {
     Name directive = _name(ps, _field(node, "directive"));
     if (directive.len < 5 || memcmp(directive.text + directive.len - 5, "undef", 5) != 0) return;
@@ -269,9 +290,8 @@ static void _collect_undef(Parser *ps, TSNode node)
     uint32_t len = 0;
     while (len < name.len && (isalnum((unsigned char)name.text[len]) || name.text[len] == '_')) len++;
     name.len = len;
-    uint32_t position = ts_node_start_byte(node);
     if (len > 0)
-        _add_binding(ps, (Binding){ .name = name, .begin = position, .end = position,
+        _add_binding(ps, (Binding){ .name = name, .begin = ts_node_start_byte(node), .end = branch_end,
                                     .kind = BINDING_UNDEF });
 }
 
@@ -296,23 +316,40 @@ static void _collect_params(Parser *ps, TSNode function)
     }
 }
 
-static void _collect_bindings(Parser *ps, TSNode node, uint32_t scope_end, int depth)
+static void _collect_enumerator(Parser *ps, TSNode node, uint32_t scope_end)
+{
+    Binding binding = { .name = _name(ps, _field(node, "name")), .begin = ts_node_end_byte(node),
+                        .end = scope_end, .value = 2 };
+    if (scope_end == FILE_SCOPE) _add_file_constant(ps, binding);
+    else _add_binding(ps, binding);
+}
+
+/* Where the code of this branch ends: at the #else or #elif, or the #endif. */
+static uint32_t _branch_end(TSNode node)
+{
+    TSNode alternative = _field(node, "alternative");
+    return ts_node_is_null(alternative) ? ts_node_end_byte(node) : ts_node_start_byte(alternative);
+}
+
+/* Ends of what surrounds a node */
+typedef struct {
+    uint32_t scope;
+    uint32_t branch;
+} Ends;
+
+static void _collect_bindings(Parser *ps, TSNode node, Ends ends, int depth)
 {
     if (depth > MAX_AST_DEPTH) return;
     if (_is(node, "preproc_def")) { _collect_macro(ps, node); return; }
-    if (_is(node, "preproc_call")) { _collect_undef(ps, node); return; }
-    if (_is(node, "enumerator")) {
-        _add_binding(ps, (Binding){ .name = _name(ps, _field(node, "name")),
-                                    .begin = ts_node_end_byte(node), .end = scope_end,
-                                    .kind = BINDING_ENUMERATOR, .value = 2 });
-        return;
-    }
-    uint32_t outer_end = scope_end;
+    if (_is(node, "preproc_call")) { _collect_undef(ps, node, ends.branch); return; }
+    if (_is(node, "enumerator")) { _collect_enumerator(ps, node, ends.scope); return; }
+    if (_is_conditional_group(node) || _is(node, "preproc_else")) ends.branch = _branch_end(node);
+    Ends outer = ends;
     bool is_function = _is(node, "function_definition");
     if (is_function) _collect_params(ps, node);
     if (is_function || _is(node, "compound_statement") || _is(node, "for_statement"))
-        scope_end = ts_node_end_byte(node);
-    bool declares_locals = scope_end != FILE_SCOPE && _is(node, "declaration");
+        ends.scope = ts_node_end_byte(node);
+    bool declares_locals = ends.scope != FILE_SCOPE && _is(node, "declaration");
 
     TSTreeCursor cursor = ts_tree_cursor_new(node);
     if (ts_tree_cursor_goto_first_child(&cursor)) {
@@ -322,25 +359,28 @@ static void _collect_bindings(Parser *ps, TSNode node, uint32_t scope_end, int d
             const char *field = is_function || declares_locals
                 ? ts_tree_cursor_current_field_name(&cursor) : NULL;
             if (declares_locals && field && strcmp(field, "declarator") == 0)
-                _collect_variable(ps, child, _declared_node(child), scope_end);
+                _collect_variable(ps, child, _declared_node(child), ends.scope);
             /* `enum { A } f(void) {}` declares A outside the function */
             bool return_type = is_function && field && strcmp(field, "type") == 0;
-            _collect_bindings(ps, child, return_type ? outer_end : scope_end, depth + 1);
+            _collect_bindings(ps, child, return_type ? outer : ends, depth + 1);
         } while (ts_tree_cursor_goto_next_sibling(&cursor));
     }
     ts_tree_cursor_delete(&cursor);
 }
 
-/* Complete the bindings of one name: #undef ends the macros before it, and
- * outer links each binding to the one it interrupts. */
+/* Complete the bindings of one name: the early one lasts until the first
+ * #define, #undef or enumerator, and outer links each to the one it hides. */
 static void _link_bindings(Binding *all, size_t first, size_t end)
 {
-    uint32_t macro_end = FILE_SCOPE;
-    for (size_t i = end; i-- > first;) {
-        if (all[i].kind == BINDING_UNDEF) macro_end = all[i].begin;
-        else if (all[i].kind == BINDING_MACRO) all[i].end = macro_end;
-    }
+    size_t event = first;
+    while (event < end && (all[event].kind == BINDING_EARLY || all[event].kind == BINDING_VARIABLE ||
+                           (all[event].kind == BINDING_CONSTANT && all[event].end != FILE_SCOPE)))
+        event++;
     for (size_t i = first; i < end; i++) {
+        if (all[i].kind == BINDING_EARLY && event < end) {
+            all[i].end = all[event].begin;
+            if (all[event].kind == BINDING_CONSTANT) all[i].value = all[event].value;
+        }
         size_t outer = i > first ? i - 1 : NO_BINDING;
         while (outer != NO_BINDING && all[outer].end <= all[i].end) outer = all[outer].outer;
         all[i].outer = outer;
@@ -358,7 +398,7 @@ static void _prepare_bindings(Parser *ps)
         bool constant = false;
         for (end = first; end < ps->bindings_count &&
                           _compare_names(all[first].name, all[end].name) == 0; end++)
-            constant |= all[end].kind == BINDING_MACRO || all[end].kind == BINDING_ENUMERATOR;
+            constant |= all[end].kind == BINDING_CONSTANT;
         if (!constant) continue;
         size_t count = end - first;
         memmove(all + kept, all + first, count * sizeof(Binding));
@@ -371,7 +411,8 @@ static void _prepare_bindings(Parser *ps)
 /* The constant an identifier stands for, or NULL. */
 static const Binding *_find_constant(Parser *ps, TSNode identifier)
 {
-    Binding key = { .name = _name(ps, identifier), .begin = ts_node_start_byte(identifier) };
+    Binding key = { .name = _name(ps, identifier), .begin = ts_node_start_byte(identifier),
+                    .value = LLONG_MAX };
     size_t low = 0, high = ps->bindings_count;
     while (low < high) {        /* find the first binding after the identifier */
         size_t middle = low + (high - low) / 2;
@@ -384,7 +425,7 @@ static const Binding *_find_constant(Parser *ps, TSNode identifier)
         if (found->outer == NO_BINDING) return NULL;
         found = &ps->bindings[found->outer];
     }
-    return found->kind == BINDING_VARIABLE ? NULL : found;
+    return found->kind == BINDING_CONSTANT || found->kind == BINDING_EARLY ? found : NULL;
 }
 
 /* =========================================================================
@@ -405,12 +446,6 @@ static bool _is_transparent(TSNode node)
 }
 
 static void _append_children(Parser *ps, CioptNodeList *list, TSNode node, int depth);
-
-static bool _is_conditional_group(TSNode node)
-{
-    return _is(node, "preproc_if") || _is(node, "preproc_ifdef") ||
-           _is(node, "preproc_elif") || _is(node, "preproc_elifdef");
-}
 
 /* Inside a function #if/#else are alternatives, like if/else. Listing them one
  * after the other would make the second look unreachable after a return. */
@@ -958,7 +993,7 @@ CioptNode *ts_parse_c_buffer(const char *source, size_t length, TsParseInfo *inf
     if (tree) {
         TSNode root = ts_tree_root_node(tree);
         if (ts_node_has_error(root)) ps.info.first_error_line = _first_error_line(root);
-        _collect_bindings(&ps, root, FILE_SCOPE, 0);
+        _collect_bindings(&ps, root, (Ends){ FILE_SCOPE, FILE_SCOPE }, 0);
         _prepare_bindings(&ps);
 
         program = _convert_group(&ps, root, CIOPT_NODE_PROGRAM);
