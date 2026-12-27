@@ -14,13 +14,13 @@ Version 0.3 adds `isr_unsafe_call`, `isr_mutex`, `isr_slow_call`, `blocking_in_c
 
 A handler often reaches a forbidden call through a function in another file. These rules, and the complexity results, need to follow it there.
 
-### 2. Missing `volatile`
+### 2. More about missing `volatile`
 
-Report variables that an interrupt handler writes and other code reads, or the other way round, when they are not `volatile` or atomic.
+`missing_volatile` reports loops that wait for a number an interrupt in the same file writes. Still open: handlers in another file, structs and arrays, project typedefs, and variables that the interrupt reads and other code writes.
 
 ### 3. Hardware waits without a timeout
 
-Report loops such as `while (!(USART1->SR & USART_SR_TXE));` that can hang forever. CiOpt already recognizes waiting loops, so this mostly needs a rule for "has no way out". Report it as information, not as an error: some of these waits are intended.
+Loops such as `while (!(USART1->SR & USART_SR_TXE));` that can hang forever. A rule named `endless_wait` was tried and left out: outside interrupts these waits are nearly always intended, and inside interrupts there were too few to judge. See [the design notes](docs/design/0.6-shared-data-and-waits.md).
 
 ### 4. Loops inside interrupts
 

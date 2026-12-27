@@ -142,6 +142,7 @@ CiOpt also warns about recursion with no path that ends it, and recursion that s
 | `isr_slow_call` | warning | `HAL_Delay`, `printf`, `malloc`, `ESP_LOGI` and similar in an interrupt |
 | `blocking_in_critical` | critical | A call that waits between `taskENTER_CRITICAL` and `taskEXIT_CRITICAL`, or the `portENTER_CRITICAL` pair |
 | `task_returns` | critical | A function passed to `xTaskCreate` or a similar call that can return |
+| `missing_volatile` | warning | A loop waits for a variable that an interrupt changes, but the variable is not `volatile`, so the compiler may read it only once |
 
 Calls from a handler to other functions in the same file are followed, and the report shows the path. CiOpt treats these as interrupt handlers:
 
@@ -162,6 +163,7 @@ CiOpt reports only what the file itself shows to be a mistake, so some real mist
 - **Macros.** A macro defined in the same file is followed if it is just one call or another name. Otherwise the calls in it are not reported. The same goes for a macro that the file defines more than once with different contents, as in `#if` and `#else`.
 - **Conditional code.** Inside a function, both sides of `#if` are checked, except `#if 0` and `#if NAME` where the file defines `NAME` as 0. Code that is compiled only in some builds can therefore be reported.
 - **Tasks.** `task_returns` is silent when the task calls something that may never return, such as a function pointer or an unknown macro. It is also silent when a task without a loop ends by calling a function of another file, unless that is a well-known one such as `printf` or `xQueueSend`.
+- **Missing `volatile`.** Only variables at file scope of a plain number type are checked, such as `bool`, `uint8_t`, `unsigned long` or `BaseType_t`. The interrupt must write the variable directly or in a function that only interrupts in the file call, and the file must not take its address. Nothing is reported if the loop contains a call, a macro call or inline assembly, for example `__WFI()`, or tests the variable with `if`.
 
 ### Unreachable code
 

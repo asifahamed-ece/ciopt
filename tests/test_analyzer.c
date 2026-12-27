@@ -298,6 +298,31 @@ static void check_variable(const char *code, bool is_volatile, bool is_static)
     ciopt_node_free(root);
 }
 
+/* Is x a single number of a type that can hide no qualifier? */
+static void check_plain_number(const char *code, bool is_plain_number)
+{
+    CioptNode *root = ts_parse_c_buffer(code, strlen(code), NULL);
+    const CioptNode *x = find_node(root, CIOPT_NODE_VARIABLE_DECL, "x");
+    TEST(code, x && x->data.var_decl.is_plain_number == is_plain_number);
+    ciopt_node_free(root);
+}
+
+static void test_plain_numbers(void)
+{
+    check_plain_number("int x;", true);
+    check_plain_number("static unsigned long int x = 1;", true);
+    check_plain_number("uint8_t y, x;", true);
+    check_plain_number("static BaseType_t x = pdFALSE;", true);
+    check_plain_number("int *x;", false);
+    check_plain_number("int x[3];", false);
+    check_plain_number("int (*x)(void);", false);
+    check_plain_number("struct s x;", false);
+    check_plain_number("my_type x;", false);
+    check_plain_number("unsigned my_type x;", false);
+    check_plain_number("_Atomic int x;", false);
+    check_plain_number("atomic_int x;", false);
+}
+
 static void test_function_flags(void)
 {
     check_function("void f(void) {}", false, false);
@@ -606,6 +631,7 @@ int main(void)
     test_reporters();
     test_nlogn_nested_loops();
     test_nlogn_loop_with_call();
+    test_plain_numbers();
     test_function_flags();
     test_variable_flags();
     test_positions();

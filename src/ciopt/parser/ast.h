@@ -56,6 +56,7 @@ typedef enum {
     CIOPT_NODE_SIZEOF,
     CIOPT_NODE_CAST,
     CIOPT_NODE_COMMA,           /* a, b; also initializer lists */
+    CIOPT_NODE_ASM,             /* inline assembly; its operands are not kept */
 
     /* Declarations */
     CIOPT_NODE_ARRAY_DECL,
@@ -129,6 +130,7 @@ struct CioptNode {
             CioptNode *init;
             bool is_static;
             bool is_volatile;        /* the object itself, not what it points to */
+            bool is_plain_number;    /* a known arithmetic type that hides no qualifier; no pointer or array */
         } var_decl;
 
         struct {

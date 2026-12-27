@@ -11,7 +11,7 @@ static const char *_type_strings[] = {
     "binary_op", "unary_op", "call", "identifier",
     "int_literal", "float_literal", "string_literal", "char_literal",
     "subscript", "member_access", "assignment", "ternary",
-    "sizeof", "cast", "comma",
+    "sizeof", "cast", "comma", "asm",
     "array_decl", "pointer_decl", "init_list", "param_list",
     "null"
 };

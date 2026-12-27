@@ -171,7 +171,7 @@ void config_set_threshold(AnalysisConfig *config, ComplexityClass threshold)
 static const char *const RULE_NAMES[] = {
     "strcat_in_loop", "strlen_in_loop_condition", "realloc_in_loop", "unsafe_gets",
     "isr_unsafe_call", "isr_mutex", "isr_slow_call", "blocking_in_critical", "task_returns",
-    "unreachable"
+    "missing_volatile", "unreachable"
 };
 
 static bool _same_rule(const char *a, const char *b)

@@ -1,4 +1,5 @@
 #include "embedded_index.h"
+#include "handler_reach.h"
 #include "control_flow.h"
 #include "../utils/string_builder.h"
 #include <stdio.h>
@@ -563,49 +564,11 @@ static void _walk(CioptNode *node, void *ctx)
  * Interrupt handlers
  * ========================================================================= */
 
-static bool _ends_with(const char *name, const char *end)
-{
-    size_t length = strlen(name), end_length = strlen(end);
-    return length >= end_length && strcmp(name + length - end_length, end) == 0;
-}
-
-static bool _is_handler_name(const char *name)
-{
-    static const char *const system[] = { "SysTick_Handler", "PendSV_Handler", "SVC_Handler" };
-    static const char *const from_task[] = {
-        "HAL_ETH_RxAllocateCallback", "HAL_ETH_RxLinkCallback",
-        "HAL_ETH_TxFreeCallback", "HAL_ETH_TxPtpCallback",
-    };
-    if (_ends_with(name, "_IRQHandler") || name_in(name, system, COUNT_OF(system))) return true;
-    /* HAL_UART_RegisterCallback() and its relatives only store a callback */
-    return strncmp(name, "HAL_", 4) == 0 && _ends_with(name, "Callback") &&
-           !name_in(name, from_task, COUNT_OF(from_task)) &&
-           strncmp(name, "HAL_UART_Abort", 14) != 0 && !strstr(name, "Register");
-}
-
 static void _add_handler(int function, void *ctx)
 {
     Scan *scan = (Scan *)ctx;
     Visit visit = { .caller = -1, .handler = function };
     _add_visit(scan, function, visit);
-}
-
-static void _find_handlers(Scan *scan)
-{
-    static const FunctionTaker registrations[] = {
-        { "gpio_isr_handler_add", 1 }, { "gpio_isr_register", 0 }, { "esp_intr_alloc", 2 },
-        { "esp_intr_alloc_intrstatus", 4 }, { "attachInterrupt", 1 },
-        { "irq_set_exclusive_handler", 1 }, { "irq_add_shared_handler", 1 },
-    };
-    const FileIndex *index = scan->index;
-    for (size_t i = 0; i < index->count; i++) {
-        const EmbeddedFunction *function = &index->functions[i];
-        if (function->node->data.func_def.is_isr || _is_handler_name(function->name) ||
-            name_in(function->name, (const char *const *)index->config->isr_handlers,
-                    index->config->isr_handlers_count))
-            _add_handler((int)i, scan);
-    }
-    find_passed_functions(index, registrations, COUNT_OF(registrations), _add_handler, scan);
 }
 
 void check_interrupt_calls(FileIndex *index)
@@ -616,7 +579,7 @@ void check_interrupt_calls(FileIndex *index)
     scan.visits = (Visit *)calloc(index->count, sizeof(Visit));
     scan.queue = (int *)malloc(index->count * sizeof(int));
     if (scan.handles && scan.visits && scan.queue) {
-        _find_handlers(&scan);
+        find_handlers(index, _add_handler, &scan);
         if (scan.count > 0) _find_mutexes(&scan);
         for (size_t i = 0; i < scan.count && !index->failed; i++) {
             int id = scan.queue[i];

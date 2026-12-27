@@ -128,6 +128,7 @@ void report_finding(FileIndex *index, size_t function, const char *rule, Pattern
 void check_interrupt_calls(FileIndex *index);
 void check_critical_sections(FileIndex *index);
 void check_task_returns(FileIndex *index);
+void check_missing_volatile(FileIndex *index);
 
 #ifdef __cplusplus
 }

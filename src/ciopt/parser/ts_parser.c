@@ -663,6 +663,28 @@ static bool _is_volatile(Parser *ps, TSNode declarator, unsigned specifiers)
                                 ts_node_start_byte(inner)) & MARK_VOLATILE;
 }
 
+/* A single number whose type says all there is to know about it. Any other
+ * typedef may contain volatile, and _Atomic needs no volatile. */
+static bool _is_plain_number(Parser *ps, TSNode declaration, TSNode declarator)
+{
+    static const char *const names[] = { "BaseType_t", "UBaseType_t", "TickType_t", "_Bool" };
+    if (_is(declarator, "init_declarator")) declarator = _field(declarator, "declarator");
+    if (!_is(declarator, "identifier") || ts_node_has_error(declaration)) return false;
+    for (uint32_t i = 0; i < ts_node_named_child_count(declaration); i++) {
+        TSNode part = ts_node_named_child(declaration, i);
+        if (_is(part, "type_qualifier") && _text_is(ps, part, "_Atomic")) return false;
+    }
+    TSNode type = _field(declaration, "type");
+    if (_is(type, "primitive_type")) return true;
+    if (_is(type, "sized_type_specifier")) {    /* `unsigned int`, not `unsigned my_type` */
+        TSNode base = _field(type, "type");
+        return ts_node_is_null(base) || _is(base, "primitive_type");
+    }
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (_text_is(ps, type, names[i])) return true;
+    return false;
+}
+
 static void _add_prototype(Parser *ps, Name name, unsigned kinds)
 {
     if (!name.text || !kinds) return;
@@ -795,6 +817,7 @@ static CioptNode *_convert_declaration(Parser *ps, TSNode node)
                 decl->data.var_decl.name = name;
                 decl->data.var_decl.is_static = specifiers & MARK_STATIC;
                 decl->data.var_decl.is_volatile = _is_volatile(ps, declarator, specifiers);
+                decl->data.var_decl.is_plain_number = _is_plain_number(ps, node, declarator);
                 if (has_init) decl->data.var_decl.init = _convert_field(ps, declarator, "value");
             }
             _append(ps, &group->data.comma.exprs, decl);
@@ -1060,6 +1083,7 @@ static CioptNode *_convert_kind(Parser *ps, TSNode node)
             r->data.cast.expr = _convert_field(ps, node, "value");
         return r;
     }
+    if (_is(node, "gnu_asm_expression")) return _new_node(ps, CIOPT_NODE_ASM, node);
     if (_is(node, "comma_expression") || _is(node, "initializer_list"))
         return _convert_group(ps, node, CIOPT_NODE_COMMA);
     if (_is(node, "initializer_pair") || _is(node, "compound_literal_expression"))
@@ -1069,7 +1093,7 @@ static CioptNode *_convert_kind(Parser *ps, TSNode node)
     if (_is(node, "parenthesized_expression") || _is(node, "else_clause"))
         return _convert_first_child(ps, node);
 
-    return NULL;    /* types, comments, preprocessor lines, assembly */
+    return NULL;    /* types, comments, preprocessor lines */
 }
 
 static CioptNode *_convert(Parser *ps, TSNode node)

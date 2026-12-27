@@ -10,6 +10,7 @@ int detect_embedded_issues(CioptNode *program, const AnalysisConfig *config,
         check_interrupt_calls(&index);
         check_critical_sections(&index);
         check_task_returns(&index);
+        check_missing_volatile(&index);
     }
     bool failed = index.failed;
     file_index_free(&index);

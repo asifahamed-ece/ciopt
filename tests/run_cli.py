@@ -672,7 +672,8 @@ with tempfile.TemporaryDirectory() as tmp:
     accepts("repeated key", "disable = unsafe_gets\ndisable = realloc_in_loop\n", 0, gets)
     accepts("handler names", "isr_handlers = my_uart_isr, board_tick\nisr_unsafe_calls = my_log\n", 2, gets)
     for rule in ("strcat_in_loop", "strlen_in_loop_condition", "isr_unsafe_call", "isr_mutex",
-                 "isr_slow_call", "blocking_in_critical", "task_returns", "unreachable"):
+                 "isr_slow_call", "blocking_in_critical", "task_returns",
+                 "missing_volatile", "unreachable"):
         accepts(rule, f"disable = {rule}\n", 0, linear)
     TICK = "void board_tick(void)\n{\nmy_log(1);\nxQueueSend(q, 0, 0);\n}\n"
     HANDLER = "void EXTI0_IRQHandler(void)\n{\nmy_log(1);\nxQueueSend(q, 0, 0);"

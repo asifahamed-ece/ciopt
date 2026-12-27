@@ -36,6 +36,8 @@ static const RuleText RULE_TEXTS[] = {
       "Keep critical sections short, and do not call blocking functions in them." },
     { "task_returns", "Task function can return",
       "A FreeRTOS task function must not return." },
+    { "missing_volatile", "Waiting for a variable that is not volatile",
+      "Declare a variable volatile when an interrupt changes it and a loop waits for it." },
     { "unreachable", "Unreachable code",
       "Remove code after return, break, continue, goto, exit or an endless loop." },
     { "complexity", "Function over the complexity threshold",

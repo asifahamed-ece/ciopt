@@ -5,6 +5,7 @@
 ### Added
 
 - Checks for interrupt handlers and FreeRTOS tasks in C: `isr_unsafe_call`, `isr_mutex`, `isr_slow_call`, `blocking_in_critical` and `task_returns`. They look at one file at a time and stay silent when the file does not prove a mistake, for example when what a helper does depends on its arguments
+- `missing_volatile` warns about a loop that waits for a variable written in an interrupt when the variable is not `volatile`
 - `// ciopt-ignore: rule_name` silences a finding
 - Settings can be kept in `.ciopt.conf` or a file given with `--config`
 - JSON findings have `end_lineno`, and interrupt findings have `call_path`, the way from the handler to the call
