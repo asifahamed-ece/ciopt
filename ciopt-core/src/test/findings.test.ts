@@ -46,6 +46,15 @@ suite('Findings', () => {
         assert.deepStrictEqual(found.map(f => f.code), ['rule']);
     });
 
+    test('complexity over the threshold is shown next to other findings', () => {
+        const critical = pattern({ severity: 'critical' });
+        const found = findings({ severity: 'critical', complexity: 'O(n^3)', exceeds_threshold: true, anti_patterns: [critical] });
+        assert.deepStrictEqual(found.map(f => [f.code, f.lineno]), [['rule', 6], ['complexity', 4]]);
+        const [warning] = findings({ severity: 'warning', complexity: 'O(n)', exceeds_threshold: true });
+        assert.deepStrictEqual([warning.code, warning.severity], ['complexity', 'warning']);
+        assert.deepStrictEqual(findings({ severity: 'warning', complexity: 'O(n^2)', exceeds_threshold: false }), []);
+    });
+
     test('the span leaves out spaces around the text', () => {
         assert.deepStrictEqual(textSpan('\t  gets(s); '), [3, 11]);
         assert.deepStrictEqual(textSpan('gets(s);'), [0, 8]);

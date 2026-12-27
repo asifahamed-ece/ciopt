@@ -100,10 +100,12 @@ suite('Analyze command', () => {
             this.timeout(60_000);
             const document = await vscode.workspace.openTextDocument(file);
             await vscode.window.showTextDocument(document);
-            const before = underlines().length;
-            await replaceText(document, 'int g;\n');
+            await vscode.commands.executeCommand('ciopt-core.analyze');
+            assert.strictEqual(underlines().length, 2);
+            await replaceText(document, source + '\n');
+            await until(() => underlines().length === 0, 'a save without an analysis removes old findings');
             await new Promise(resolve => setTimeout(resolve, 1000));
-            assert.strictEqual(underlines().length, before);
+            assert.strictEqual(underlines().length, 0);
 
             await setAnalyzeOnSave(true);
             await replaceText(document, source);
@@ -126,10 +128,49 @@ suite('Analyze command', () => {
             }
         });
 
+        test('text changed during the analysis gets no underlines', async function () {
+            this.timeout(30_000);
+            await setAnalyzeOnSave(false);
+            const document = await vscode.workspace.openTextDocument(file);
+            await vscode.window.showTextDocument(document);
+            await replaceText(document, source);
+            // The engine needs long enough for the edit below to come first
+            const large = source + Array.from({ length: 20_000 }, (_, i) => `int f${i}(int n) { while (n) { n--; } return n; }\n`).join('');
+            await replaceText(document, large);
+            const command = vscode.commands.executeCommand('ciopt-core.analyze');
+            const edit = new vscode.WorkspaceEdit();
+            edit.insert(uri, new vscode.Position(0, 0), '\n');
+            await vscode.workspace.applyEdit(edit);
+            await command;
+            assert.strictEqual(underlines().length, 0);
+            await replaceText(document, source);
+        });
+
+        test('C++ headers get no underlines', async function () {
+            this.timeout(60_000);
+            const header = path.join(folder, 'shape.h');
+            const headerUri = vscode.Uri.file(header);
+            const found = () => vscode.languages.getDiagnostics(headerUri).filter(d => d.source === 'CiOpt').length;
+            const code = 'void f(char *d, char **w, int n) { for (int i = 0; i < n; i++) strcat(d, w[i]); }\n';
+            fs.writeFileSync(header, `class Shape {\npublic:\n    Shape() : a(0) {}\n    virtual ~Shape() = default;\nprivate:\n    int a;\n};\n${code}`);
+            assert.ok(parseReport(await runEngine(engine, header)).files[0].parse_errors.length > 0);
+            let document = await vscode.workspace.openTextDocument(headerUri);
+            document = await vscode.languages.setTextDocumentLanguage(document, 'cpp');
+            await vscode.window.showTextDocument(document);
+            await vscode.commands.executeCommand('ciopt-core.analyze');
+            assert.strictEqual(found(), 0);
+
+            // The same file is underlined when VS Code knows that it is C
+            document = await vscode.languages.setTextDocumentLanguage(document, 'c');
+            await vscode.commands.executeCommand('ciopt-core.analyze');
+            assert.ok(found() > 0);
+        });
+
         test('closing the file removes its findings', async function () {
             this.timeout(60_000);
             const document = await vscode.workspace.openTextDocument(file);
             await vscode.window.showTextDocument(document);
+            await setAnalyzeOnSave(true);
             await replaceText(document, source);
             await until(() => underlines().length === 2, 'findings are shown');
             // Changing the language closes the document and opens it again at once.

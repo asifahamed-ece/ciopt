@@ -12,6 +12,7 @@ mkdir -p "release/latest/download" "release/download/v0.4.0" "run ner temp"
 cat > release/latest/download/ciopt-linux-x64 <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$@" '=' >> calls
+printf 'src/a\n::error ::from a file name' >&2
 while [ $# -gt 0 ]; do
     if [ "$1" = --output ]; then echo '{}' > "$2"; fi
     shift
@@ -68,6 +69,30 @@ check "unknown fail-on-findings" 1 "" "" "must be true or false" INPUT_FAIL_ON_F
 check "unsupported platform" 1 "" "" "no CiOpt program for Windows on ARM64" RUNNER_OS=Windows RUNNER_ARCH=ARM64
 check "unknown release" 1 "" "" "Cannot download" INPUT_VERSION=9.9.9
 check "a version that is a path" 1 "" "" "version must be" INPUT_VERSION=../latest
+for input in THRESHOLD CONFIG BASELINE SARIF_FILE VERSION FAIL_ON_FINDINGS; do
+    check "a line break in $input" 1 "" "" "must be a single line" "INPUT_$input"=$'true\nexit-code=0'
+done
+
+# Everything CiOpt prints must be between ::stop-commands::TOKEN and ::TOKEN::
+check_wrapped() {
+    local name=$1 runs=$2
+    if awk -v runs="$runs" '
+        /^::stop-commands::/ { token = substr($0, 18); if (length(token) < 16 || token in seen) bad = 1; seen[token]; next }
+        token != "" && $0 == "::" token "::" { token = ""; n++; next }
+        /from a file name/ && token == "" { bad = 1 }
+        END { exit bad || token != "" || n != runs }' log
+    then
+        echo "ok: $name"
+    else
+        echo "FAILED: $name"; cat log; failures=$((failures + 1))
+    fi
+}
+check "output with a workflow command" 1 $'sarif-file=a.sarif\nexit-code=2' \
+    "analyze|--format|sarif|--output|a.sarif|--|.|=|analyze|--|.|=|" "" INPUT_SARIF_FILE=a.sarif STUB_STATUS=2
+check_wrapped "both runs are wrapped" 2
+check "a failure with a workflow command" 1 "exit-code=1" "analyze|--|.|=|" "" STUB_STATUS=1
+check_wrapped "a failed run is wrapped" 1
+
 cp release/latest/download/ciopt-linux-x64 release/latest/download/ciopt-linux-arm64
 check "a program that is not in SHA256SUMS" 1 "" "" "does not list" RUNNER_ARCH=ARM64
 echo changed >> release/latest/download/ciopt-linux-x64

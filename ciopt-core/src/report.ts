@@ -9,6 +9,8 @@ export interface FunctionReport {
     end_lineno: number;
     severity: string;
     complexity?: string;
+    /** The complexity is worse than the threshold. Missing in reports of older engines. */
+    exceeds_threshold?: boolean;
     confidence?: number;
     explanations?: { lineno: number; description: string }[];
     warnings?: string[];
