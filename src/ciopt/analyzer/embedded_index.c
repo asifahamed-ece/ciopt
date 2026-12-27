@@ -110,7 +110,7 @@ bool is_context_word(const char *name, bool is_call)
 {
     static const char *const words[] = {
         "inisr", "inirq", "isisr", "isirq", "insideinterrupt", "ininterrupt",
-        "interruptnesting", "canyield",
+        "interruptnesting", "canyield", "irqactive",
         "handlermode", "isrcontext", "irqcontext", "interruptcontext", "inexception", "ipsr", "icsr",
     };
     static const char *const origins[] = { "fromisr", "fromirq", "frominterrupt" };

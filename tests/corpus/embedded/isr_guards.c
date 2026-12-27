@@ -75,3 +75,9 @@ void EXTI2_IRQHandler(void)
     if (irq_count > 3) vTaskDelay(1); // RULE isr_unsafe_call
     if (pin_isr) vTaskDelay(1); // RULE isr_unsafe_call
 }
+
+static void irq_active_guard(void)
+{
+    if (!irq_active()) vTaskDelay(1);
+}
+void EXTI9_IRQHandler(void) { irq_active_guard(); }
