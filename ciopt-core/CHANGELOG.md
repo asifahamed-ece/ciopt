@@ -4,6 +4,15 @@ All notable changes to the "ciopt-core" extension will be documented in this fil
 
 Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how to structure this file.
 
+## [Unreleased]
+
+### Added
+
+- Findings are underlined in the code and listed in the Problems panel, with the rule name, the suggestion and the call path
+- Setting `ciopt-core.analyzeOnSave`, off by default, analyzes C files when they are saved, without opening the report
+- Settings for the analysis are read from `.ciopt.conf` in the workspace folder, or beside the file if no folder is open
+- Works in untrusted workspaces: your code is only read, never run
+
 ## [0.1.1] - 2026-12-25
 
 ### Changed

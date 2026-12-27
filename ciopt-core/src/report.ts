@@ -2,7 +2,7 @@ import * as path from 'path';
 
 /** The parts of `ciopt analyze --format json` that the report uses. */
 export interface AntiPattern { name: string; severity: string; lineno: number; description: string; suggestion: string; call_path?: string; }
-export interface DeadCode { kind: string; lineno: number; description: string; }
+export interface DeadCode { kind: string; lineno: number; description: string; suggestion?: string; }
 export interface FunctionReport {
     name: string;
     lineno: number;
