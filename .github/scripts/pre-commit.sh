@@ -26,4 +26,19 @@ if [ ! -x "$program" ]; then
     mv -f "$root/$folder/program" "$program"
 fi
 
-"$program" analyze "$@"
+args=()
+count=0
+for arg in "$@"; do
+    # A file name that looks like an option must not be read as one
+    if [ "${arg#-}" != "$arg" ] && [ -e "$arg" ]; then
+        arg="./$arg"
+    fi
+    args[$count]=$arg
+    count=$((count + 1))
+done
+
+if [ "$count" -gt 0 ]; then
+    "$program" analyze "${args[@]}"
+else
+    "$program" analyze
+fi
