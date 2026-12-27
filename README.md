@@ -167,7 +167,7 @@ CiOpt reports only what the file itself shows to be a mistake, so some real mist
 
 ### Unreachable code
 
-Statements after `return`, `break`, `continue`, `goto`, `exit()` or a loop that never ends. The name of this finding is `unreachable`.
+Statements after `return`, `break`, `continue`, `goto`, `exit()` or a loop that never ends. The name of this finding is `unreachable`. A function that CiOpt could not parse completely is not checked.
 
 ## Silence a Finding
 

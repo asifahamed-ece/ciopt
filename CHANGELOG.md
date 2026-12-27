@@ -22,6 +22,7 @@
 
 ### Fixed
 
+- Code is no longer called unreachable in a function that could not be parsed completely
 - Running out of memory while a file is read or checked is reported instead of giving an incomplete result
 
 ## [0.2.0] - 2026-12-24

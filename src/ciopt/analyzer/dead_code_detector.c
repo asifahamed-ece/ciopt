@@ -113,7 +113,8 @@ DeadCodeAnalysis *detect_dead_code(CioptNode *func_node)
     if (!func_node || func_node->type != CIOPT_NODE_FUNCTION_DEF) return NULL;
 
     DeadCodeAnalysis *dca = dead_code_analysis_create();
-    if (dca && func_node->data.func_def.body)
+    /* What could not be parsed may be the #else that makes the rest reachable */
+    if (dca && func_node->data.func_def.body && !func_node->data.func_def.has_syntax_error)
         _check_unreachable(func_node->data.func_def.body, dca);
     return dca;
 }
