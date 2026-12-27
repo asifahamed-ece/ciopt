@@ -20,10 +20,24 @@ typedef struct {
     uint32_t len;
 } Name;
 
+typedef enum {
+    BINDING_MACRO,
+    BINDING_UNDEF,
+    BINDING_ENUMERATOR,
+    BINDING_VARIABLE,           /* a parameter or local that may hide a constant */
+} BindingKind;
+
+/* What a name stands for from one byte of the source up to another */
 typedef struct {
-    char *name;
+    Name name;
+    uint32_t begin, end;
+    size_t outer;               /* the next binding to try when this has ended */
+    BindingKind kind;
     long long value;
-} Constant;
+} Binding;
+
+#define NO_BINDING SIZE_MAX
+#define FILE_SCOPE UINT32_MAX
 
 typedef struct {
     const char *source;
@@ -31,9 +45,9 @@ typedef struct {
     int depth;
     bool in_function;
     SourceMarks marks;
-    Constant *constants;        /* object-like macros and enumerators */
-    size_t constants_count;
-    size_t constants_capacity;
+    Binding *bindings;          /* by name, then by begin */
+    size_t bindings_count;
+    size_t bindings_capacity;
     Name *isr_names;            /* prototypes that are marked as interrupts */
     size_t isr_names_count;
     size_t isr_names_capacity;
@@ -162,6 +176,9 @@ static TSNode _param_node(TSNode param)
 
 /* =========================================================================
  * Compile-time constants: `#define SIZE 64` and enumerators
+ *
+ * Each has a range of the source where it is valid. Parameters and locals are
+ * listed as well, because they hide a constant of the same name.
  * ========================================================================= */
 
 static bool _is_upper_name(const char *text, size_t len)
@@ -198,23 +215,24 @@ static bool _is_constant_text(const char *text)
     return any;
 }
 
-static void _add_constant(Parser *ps, char *name, long long value)
+static void _add_binding(Parser *ps, Binding binding)
 {
-    if (!name) return;
-    if (ps->constants_count == ps->constants_capacity) {
-        size_t capacity = ps->constants_capacity ? ps->constants_capacity * 2 : 32;
-        Constant *grown = (Constant *)realloc(ps->constants, capacity * sizeof(Constant));
-        if (!grown) { free(name); return; }
-        ps->constants = grown;
-        ps->constants_capacity = capacity;
+    if (!binding.name.text) return;
+    if (ps->bindings_count == ps->bindings_capacity) {
+        size_t capacity = ps->bindings_capacity ? ps->bindings_capacity * 2 : 32;
+        Binding *grown = (Binding *)realloc(ps->bindings, capacity * sizeof(Binding));
+        if (!grown) return;
+        ps->bindings = grown;
+        ps->bindings_capacity = capacity;
     }
-    ps->constants[ps->constants_count].name = name;
-    ps->constants[ps->constants_count++].value = value;
+    ps->bindings[ps->bindings_count++] = binding;
 }
 
-static int _compare_constants(const void *a, const void *b)
+static int _compare_bindings(const void *a, const void *b)
 {
-    return strcmp(((const Constant *)a)->name, ((const Constant *)b)->name);
+    const Binding *x = (const Binding *)a, *y = (const Binding *)b;
+    int order = _compare_names(x->name, y->name);
+    return order ? order : (x->begin > y->begin) - (x->begin < y->begin);
 }
 
 /* The exact value rarely matters, only that it is fixed. When it is not a
@@ -228,33 +246,145 @@ static long long _constant_value(const char *text)
     return end != text && *end == '\0' ? value : 2;
 }
 
-static void _collect_constants(Parser *ps, TSNode node, int depth)
+static void _collect_macro(Parser *ps, TSNode node)
+{
+    char *value = _text(ps, _field(node, "value"));
+    if (!value) return;
+    char *comment = strstr(value, "/*");
+    if (!comment) comment = strstr(value, "//");
+    if (comment) *comment = '\0';
+    if (_is_constant_text(value))
+        _add_binding(ps, (Binding){ .name = _name(ps, _field(node, "name")),
+                                    .begin = ts_node_start_byte(node), .end = FILE_SCOPE,
+                                    .kind = BINDING_MACRO, .value = _constant_value(value) });
+    free(value);
+}
+
+static void _collect_undef(Parser *ps, TSNode node)
+{
+    Name directive = _name(ps, _field(node, "directive"));
+    if (directive.len < 5 || memcmp(directive.text + directive.len - 5, "undef", 5) != 0) return;
+    Name name = _name(ps, _field(node, "argument"));
+    while (name.len && isspace((unsigned char)*name.text)) { name.text++; name.len--; }
+    uint32_t len = 0;
+    while (len < name.len && (isalnum((unsigned char)name.text[len]) || name.text[len] == '_')) len++;
+    name.len = len;
+    uint32_t position = ts_node_start_byte(node);
+    if (len > 0)
+        _add_binding(ps, (Binding){ .name = name, .begin = position, .end = position,
+                                    .kind = BINDING_UNDEF });
+}
+
+/* A name is declared from the end of its declarator to the end of the scope. */
+static void _collect_variable(Parser *ps, TSNode declarator, TSNode name, uint32_t scope_end)
+{
+    if (_is(declarator, "init_declarator")) declarator = _field(declarator, "declarator");
+    if (ts_node_is_null(declarator)) return;
+    _add_binding(ps, (Binding){ .name = _name(ps, name), .begin = ts_node_end_byte(declarator),
+                                .end = scope_end, .kind = BINDING_VARIABLE });
+}
+
+static void _collect_params(Parser *ps, TSNode function)
+{
+    TSNode declarator = _function_declarator(_field(function, "declarator"));
+    if (ts_node_is_null(declarator)) return;
+    TSNode params = _field(declarator, "parameters");
+    if (ts_node_is_null(params)) return;
+    for (uint32_t i = 0; i < ts_node_named_child_count(params); i++) {
+        TSNode param = ts_node_named_child(params, i);
+        _collect_variable(ps, param, _param_node(param), ts_node_end_byte(function));
+    }
+}
+
+static void _collect_bindings(Parser *ps, TSNode node, uint32_t scope_end, int depth)
 {
     if (depth > MAX_AST_DEPTH) return;
-    if (_is(node, "preproc_def")) {
-        char *value = _text(ps, _field(node, "value"));
-        if (value) {
-            char *comment = strstr(value, "/*");
-            if (!comment) comment = strstr(value, "//");
-            if (comment) *comment = '\0';
-            if (_is_constant_text(value))
-                _add_constant(ps, _text(ps, _field(node, "name")), _constant_value(value));
-            free(value);
-        }
-        return;
-    }
+    if (_is(node, "preproc_def")) { _collect_macro(ps, node); return; }
+    if (_is(node, "preproc_call")) { _collect_undef(ps, node); return; }
     if (_is(node, "enumerator")) {
-        _add_constant(ps, _text(ps, _field(node, "name")), 2);
+        _add_binding(ps, (Binding){ .name = _name(ps, _field(node, "name")),
+                                    .begin = ts_node_end_byte(node), .end = scope_end,
+                                    .kind = BINDING_ENUMERATOR, .value = 2 });
         return;
     }
+    uint32_t outer_end = scope_end;
+    bool is_function = _is(node, "function_definition");
+    if (is_function) _collect_params(ps, node);
+    if (is_function || _is(node, "compound_statement") || _is(node, "for_statement"))
+        scope_end = ts_node_end_byte(node);
+    bool declares_locals = scope_end != FILE_SCOPE && _is(node, "declaration");
+
     TSTreeCursor cursor = ts_tree_cursor_new(node);
     if (ts_tree_cursor_goto_first_child(&cursor)) {
         do {
             TSNode child = ts_tree_cursor_current_node(&cursor);
-            if (ts_node_is_named(child)) _collect_constants(ps, child, depth + 1);
+            if (!ts_node_is_named(child)) continue;
+            const char *field = is_function || declares_locals
+                ? ts_tree_cursor_current_field_name(&cursor) : NULL;
+            if (declares_locals && field && strcmp(field, "declarator") == 0)
+                _collect_variable(ps, child, _declared_node(child), scope_end);
+            /* `enum { A } f(void) {}` declares A outside the function */
+            bool return_type = is_function && field && strcmp(field, "type") == 0;
+            _collect_bindings(ps, child, return_type ? outer_end : scope_end, depth + 1);
         } while (ts_tree_cursor_goto_next_sibling(&cursor));
     }
     ts_tree_cursor_delete(&cursor);
+}
+
+/* Complete the bindings of one name: #undef ends the macros before it, and
+ * outer links each binding to the one it interrupts. */
+static void _link_bindings(Binding *all, size_t first, size_t end)
+{
+    uint32_t macro_end = FILE_SCOPE;
+    for (size_t i = end; i-- > first;) {
+        if (all[i].kind == BINDING_UNDEF) macro_end = all[i].begin;
+        else if (all[i].kind == BINDING_MACRO) all[i].end = macro_end;
+    }
+    for (size_t i = first; i < end; i++) {
+        size_t outer = i > first ? i - 1 : NO_BINDING;
+        while (outer != NO_BINDING && all[outer].end <= all[i].end) outer = all[outer].outer;
+        all[i].outer = outer;
+    }
+}
+
+/* Sort the bindings and keep only names that are a constant somewhere. */
+static void _prepare_bindings(Parser *ps)
+{
+    Binding *all = ps->bindings;
+    size_t kept = 0;
+    if (ps->bindings_count > 1)
+        qsort(all, ps->bindings_count, sizeof(Binding), _compare_bindings);
+    for (size_t first = 0, end; first < ps->bindings_count; first = end) {
+        bool constant = false;
+        for (end = first; end < ps->bindings_count &&
+                          _compare_names(all[first].name, all[end].name) == 0; end++)
+            constant |= all[end].kind == BINDING_MACRO || all[end].kind == BINDING_ENUMERATOR;
+        if (!constant) continue;
+        size_t count = end - first;
+        memmove(all + kept, all + first, count * sizeof(Binding));
+        _link_bindings(all, kept, kept + count);
+        kept += count;
+    }
+    ps->bindings_count = kept;
+}
+
+/* The constant an identifier stands for, or NULL. */
+static const Binding *_find_constant(Parser *ps, TSNode identifier)
+{
+    Binding key = { .name = _name(ps, identifier), .begin = ts_node_start_byte(identifier) };
+    size_t low = 0, high = ps->bindings_count;
+    while (low < high) {        /* find the first binding after the identifier */
+        size_t middle = low + (high - low) / 2;
+        if (_compare_bindings(&ps->bindings[middle], &key) <= 0) low = middle + 1;
+        else high = middle;
+    }
+    if (low == 0 || _compare_names(ps->bindings[low - 1].name, key.name) != 0) return NULL;
+    const Binding *found = &ps->bindings[low - 1];
+    while (found->end <= key.begin) {
+        if (found->outer == NO_BINDING) return NULL;
+        found = &ps->bindings[found->outer];
+    }
+    return found->kind == BINDING_VARIABLE ? NULL : found;
 }
 
 /* =========================================================================
@@ -587,16 +717,10 @@ static CioptNode *_convert_number(Parser *ps, TSNode node)
 
 static CioptNode *_convert_identifier(Parser *ps, TSNode node)
 {
+    const Binding *constant = _find_constant(ps, node);
+    if (constant) return _int_node(node, constant->value);
     char *name = _text(ps, node);
     if (!name) return NULL;
-    Constant key = { name, 0 };
-    const Constant *constant = ps->constants_count == 0 ? NULL :
-        (const Constant *)bsearch(&key, ps->constants, ps->constants_count,
-                                  sizeof(Constant), _compare_constants);
-    if (constant) {
-        free(name);
-        return _int_node(node, constant->value);
-    }
     CioptNode *result = _new_node(CIOPT_NODE_IDENTIFIER, node);
     if (result) result->data.identifier.name = name;
     else free(name);
@@ -834,17 +958,15 @@ CioptNode *ts_parse_c_buffer(const char *source, size_t length, TsParseInfo *inf
     if (tree) {
         TSNode root = ts_tree_root_node(tree);
         if (ts_node_has_error(root)) ps.info.first_error_line = _first_error_line(root);
-        _collect_constants(&ps, root, 0);
-        if (ps.constants_count > 1)
-            qsort(ps.constants, ps.constants_count, sizeof(Constant), _compare_constants);
+        _collect_bindings(&ps, root, FILE_SCOPE, 0);
+        _prepare_bindings(&ps);
 
         program = _convert_group(&ps, root, CIOPT_NODE_PROGRAM);
         _apply_isr_prototypes(&ps, program);
         if (info) *info = ps.info;
         ts_tree_delete(tree);
     }
-    for (size_t i = 0; i < ps.constants_count; i++) free(ps.constants[i].name);
-    free(ps.constants);
+    free(ps.bindings);
     free(ps.isr_names);
     source_marks_free(&ps.marks);
     ts_parser_delete(parser);

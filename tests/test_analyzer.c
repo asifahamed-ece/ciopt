@@ -387,6 +387,18 @@ static void test_positions(void)
     ciopt_node_free(root);
 }
 
+/* An identifier that names a function stays one, whatever other scopes say. */
+static void test_function_names(void)
+{
+    CioptNode *root = parse_clean("void g(void) { enum { task = 1 }; }\n"
+                                  "#define run 3\n#undef run\n"
+                                  "void task(void) {} void run(void) {}\n"
+                                  "void h(void) { start(task); start(run); }\n");
+    TEST("function name after an enumerator", find_node(root, CIOPT_NODE_IDENTIFIER, "task") != NULL);
+    TEST("function name after #undef", find_node(root, CIOPT_NODE_IDENTIFIER, "run") != NULL);
+    ciopt_node_free(root);
+}
+
 /* Input that ends in the middle of something. The buffer has no terminator, so
  * the sanitizers see any read past its end. */
 static void test_unfinished_input(void)
@@ -426,6 +438,7 @@ int main(void)
     test_function_flags();
     test_variable_flags();
     test_positions();
+    test_function_names();
     test_unfinished_input();
 
     printf("\n=== Summary: %d passed, %d failed ===\n", tests_passed, tests_failed);
