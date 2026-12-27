@@ -23,6 +23,7 @@
 ### Fixed
 
 - Code is no longer called unreachable in a function that could not be parsed completely
+- The value of a `#define` was not known in files with Windows line endings
 - Running out of memory while a file is read or checked is reported instead of giving an incomplete result
 
 ## [0.2.0] - 2026-12-24

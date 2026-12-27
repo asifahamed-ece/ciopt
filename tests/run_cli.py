@@ -746,5 +746,25 @@ with tempfile.TemporaryDirectory() as tmp:
     got = run(linear, cwd=tmp)
     check("unreadable .ciopt.conf", got.returncode == 1 and b".ciopt.conf" in got.stderr, got.stderr)
 
+# The whole corpus gives the same results with Windows line endings
+with tempfile.TemporaryDirectory() as tmp:
+    corpus = os.path.join(os.path.dirname(os.path.abspath(__file__)), "corpus")
+    results = []
+    for ending in (b"\n", b"\r\n"):
+        count = 0
+        for folder, _, names in os.walk(corpus):
+            target = os.path.join(tmp, os.path.relpath(folder, corpus))
+            os.makedirs(target, exist_ok=True)
+            count += len(names)
+            for name in names:
+                with open(os.path.join(folder, name), "rb") as f:
+                    text = f.read().replace(b"\r\n", b"\n").replace(b"\n", ending)
+                with open(os.path.join(target, name), "wb") as f:
+                    f.write(text)
+        files = json.loads(run(tmp, "-f", "json").stdout)["files"]
+        results.append({f["path"]: f["functions"] for f in files})
+    different = [path for path in results[0] if results[0][path] != results[1].get(path)]
+    check("line endings do not matter", len(results[0]) == count and not different, different)
+
 print(f"=== CLI: {total - failed} passed, {failed} failed ===")
 sys.exit(failed > 0)

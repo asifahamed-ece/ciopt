@@ -293,7 +293,7 @@ static bool _plain_number(const char *text, long long *value)
     *value = strtoll(text, &end, 0);
     bool in_range = errno == 0;
     bool complete = end != text;
-    while (*end && strchr("uUlL) \t", *end)) end++;
+    while (*end && (strchr("uUlL)", *end) || isspace((unsigned char)*end))) end++;     /* also \r */
     if (complete && *end == '\0') return in_range;
     *value = STAND_IN;
     return false;
