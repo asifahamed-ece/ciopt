@@ -34,7 +34,7 @@ Unsaved changes are saved before the file is analyzed.
 |---|---|---|
 | `ciopt-core.analyzeOnSave` | `false` | Analyze `.c` and `.h` files when you save them, and update the underlines without opening the report. If this fails, the reason is in the **CiOpt-Core** output channel |
 
-Underlines go away when you close the file. To silence a finding, write `// ciopt-ignore: rule_name` on its line.
+Underlines go away when you close the file. To silence a finding, write `// ciopt-ignore: rule_name` on its line. A complexity result cannot be silenced by a comment; change `threshold` in `.ciopt.conf` instead.
 
 Put a `.ciopt.conf` file in your workspace folder, or beside the C file if no folder is open, to turn off rules, change the complexity threshold or name your own interrupt handlers. See the [list of settings](https://github.com/asifahamed-ece/ciopt#configuration-file).
 
