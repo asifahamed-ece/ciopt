@@ -41,6 +41,12 @@ int dead_code_analysis_add(DeadCodeAnalysis *dca, const char *kind,
                             int lineno, int end_lineno, const char *name,
                             const char *desc, const char *suggestion);
 
+/* Remove and free every item for which silenced() is true, and correct the
+ * counts. dca may be NULL. */
+void dead_code_analysis_remove_if(DeadCodeAnalysis *dca,
+                                  bool (*silenced)(const DeadCodeItem *item, void *ctx),
+                                  void *ctx);
+
 /* Detect dead code in a function AST node. */
 DeadCodeAnalysis *detect_dead_code(CioptNode *func_node);
 

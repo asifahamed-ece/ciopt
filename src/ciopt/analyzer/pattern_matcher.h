@@ -69,6 +69,12 @@ int pattern_analysis_add_embedded(PatternAnalysis *pa, const char *name,
                                   const char *desc, const char *suggestion,
                                   const char *call_path);
 
+/* Remove and free every finding for which silenced() is true, and correct the
+ * counts. pa may be NULL. */
+void pattern_analysis_remove_if(PatternAnalysis *pa,
+                                bool (*silenced)(const AntiPattern *pattern, void *ctx),
+                                void *ctx);
+
 /* Detect anti-patterns in a function AST node. */
 PatternAnalysis *detect_patterns(CioptNode *func_node);
 

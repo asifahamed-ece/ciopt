@@ -9,17 +9,26 @@ DeadCodeAnalysis *dead_code_analysis_create(void)
     return (DeadCodeAnalysis *)calloc(1, sizeof(DeadCodeAnalysis));
 }
 
+static void _free_item(DeadCodeItem *item)
+{
+    free(item->kind);
+    free(item->name);
+    free(item->description);
+    free(item->suggestion);
+}
+
 void dead_code_analysis_free(DeadCodeAnalysis *dca)
 {
     if (!dca) return;
-    for (size_t i = 0; i < dca->count; i++) {
-        free(dca->items[i].kind);
-        free(dca->items[i].name);
-        free(dca->items[i].description);
-        free(dca->items[i].suggestion);
-    }
+    for (size_t i = 0; i < dca->count; i++) _free_item(&dca->items[i]);
     free(dca->items);
     free(dca);
+}
+
+static void _count_kind(DeadCodeAnalysis *dca, const char *kind, int change)
+{
+    if (strcmp(kind, "unreachable") == 0) dca->unreachable_count += change;
+    else if (strcmp(kind, "unused_variable") == 0) dca->unused_variable_count += change;
 }
 
 int dead_code_analysis_add(DeadCodeAnalysis *dca, const char *kind,
@@ -43,9 +52,26 @@ int dead_code_analysis_add(DeadCodeAnalysis *dca, const char *kind,
     item->description = strdup(desc);
     item->suggestion = strdup(suggestion);
 
-    if (strcmp(kind, "unreachable") == 0) dca->unreachable_count++;
-    else if (strcmp(kind, "unused_variable") == 0) dca->unused_variable_count++;
+    _count_kind(dca, kind, 1);
     return 0;
+}
+
+void dead_code_analysis_remove_if(DeadCodeAnalysis *dca,
+                                  bool (*silenced)(const DeadCodeItem *item, void *ctx),
+                                  void *ctx)
+{
+    if (!dca) return;
+    size_t kept = 0;
+    for (size_t i = 0; i < dca->count; i++) {
+        DeadCodeItem *item = &dca->items[i];
+        if (!silenced(item, ctx)) {
+            dca->items[kept++] = *item;
+            continue;
+        }
+        if (item->kind) _count_kind(dca, item->kind, -1);
+        _free_item(item);
+    }
+    dca->count = kept;
 }
 
 /* A stray `;`, the `break;` people write after `return` in a switch, or a last

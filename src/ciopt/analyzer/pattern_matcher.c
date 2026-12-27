@@ -12,17 +12,20 @@ PatternAnalysis *pattern_analysis_create(const char *func_name)
     return pa;
 }
 
+static void _free_pattern(AntiPattern *p)
+{
+    free(p->name);
+    free(p->description);
+    free(p->suggestion);
+    free(p->estimated_impact);
+    free(p->call_path);
+}
+
 void pattern_analysis_free(PatternAnalysis *pa)
 {
     if (!pa) return;
     free(pa->function_name);
-    for (size_t i = 0; i < pa->count; i++) {
-        free(pa->anti_patterns[i].name);
-        free(pa->anti_patterns[i].description);
-        free(pa->anti_patterns[i].suggestion);
-        free(pa->anti_patterns[i].estimated_impact);
-        free(pa->anti_patterns[i].call_path);
-    }
+    for (size_t i = 0; i < pa->count; i++) _free_pattern(&pa->anti_patterns[i]);
     free(pa->anti_patterns);
     free(pa);
 }
@@ -68,6 +71,25 @@ int pattern_analysis_add_embedded(PatternAnalysis *pa, const char *name,
         return -1;
     if (call_path) pa->anti_patterns[pa->count - 1].call_path = strdup(call_path);
     return 0;
+}
+
+void pattern_analysis_remove_if(PatternAnalysis *pa,
+                                bool (*silenced)(const AntiPattern *pattern, void *ctx),
+                                void *ctx)
+{
+    if (!pa) return;
+    size_t kept = 0;
+    for (size_t i = 0; i < pa->count; i++) {
+        AntiPattern *p = &pa->anti_patterns[i];
+        if (!silenced(p, ctx)) {
+            pa->anti_patterns[kept++] = *p;
+            continue;
+        }
+        if (p->severity == PATTERN_CRITICAL) pa->critical_count--;
+        else if (p->severity == PATTERN_WARNING) pa->warning_count--;
+        _free_pattern(p);
+    }
+    pa->count = kept;
 }
 
 typedef struct {

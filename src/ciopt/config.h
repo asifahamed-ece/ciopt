@@ -86,6 +86,19 @@ AnalysisConfig *config_create_default(void);
 /* Free analysis configuration */
 void config_free(AnalysisConfig *config);
 
+/* Set the level that counts as a warning. A looser threshold also relaxes the
+ * level called critical. */
+void config_set_threshold(AnalysisConfig *config, ComplexityClass threshold);
+
+/* Is this rule in disabled_rules? '-' and '_' are the same. */
+bool config_rule_disabled(const AnalysisConfig *config, const char *rule);
+
+/* Add the settings of a configuration file. On failure, returns false and
+ * writes a message such as "path:3: unknown key 'x'" to error; settings before
+ * that line stay in effect. */
+bool config_load_file(AnalysisConfig *config, const char *path,
+                      char *error, size_t error_size);
+
 #ifdef __cplusplus
 }
 #endif

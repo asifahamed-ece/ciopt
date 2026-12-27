@@ -25,6 +25,8 @@ enum {
     EXIT_EXCEEDED = 2       /* a function is critical or over the threshold */
 };
 
+#define DEFAULT_CONFIG_FILE ".ciopt.conf"
+
 static void print_usage(FILE *out, const char *prog)
 {
     fprintf(out, "CiOpt - C Code Complexity Analysis Engine v%s\n", CIOPT_VERSION);
@@ -39,7 +41,10 @@ static void print_usage(FILE *out, const char *prog)
     fprintf(out, "  --verbose, -v                        Show detailed explanations\n");
     fprintf(out, "  --threshold     CLASS                Fail if any function is worse than this\n");
     fprintf(out, "                                       (default: O(n^2)). One of: O(1), O(log n),\n");
-    fprintf(out, "                                       O(n), O(n log n), O(n^2), O(n^3), O(2^n)\n\n");
+    fprintf(out, "                                       O(n), O(n log n), O(n^2), O(n^3), O(2^n)\n");
+    fprintf(out, "  --config        FILE                 Read settings from this file (default:\n");
+    fprintf(out, "                                       %s in the current directory, if any)\n\n",
+            DEFAULT_CONFIG_FILE);
     fprintf(out, "Exit codes: 0 clean, 1 analysis failed, 2 critical finding or threshold exceeded\n");
 }
 
@@ -54,8 +59,10 @@ static void print_version(void)
 typedef struct {
     const char *path;
     const char *output_path;
+    const char *config_path;
     ReportFormat format;
     ComplexityClass threshold;
+    bool has_threshold;
     bool verbose;
     bool help;
 } Options;
@@ -82,7 +89,8 @@ static bool parse_options(int argc, char *argv[], Options *opts)
         bool is_format = strcmp(arg, "--format") == 0 || strcmp(arg, "-f") == 0;
         bool is_output = strcmp(arg, "--output") == 0 || strcmp(arg, "-o") == 0;
         bool is_threshold = strcmp(arg, "--threshold") == 0;
-        if (!is_format && !is_output && !is_threshold) {
+        bool is_config = strcmp(arg, "--config") == 0;
+        if (!is_format && !is_output && !is_threshold && !is_config) {
             fprintf(stderr, "Error: Unknown option '%s'\n", arg);
             return false;
         }
@@ -93,11 +101,14 @@ static bool parse_options(int argc, char *argv[], Options *opts)
         const char *value = argv[++i];
         if (is_output) {
             opts->output_path = value;
+        } else if (is_config) {
+            opts->config_path = value;
         } else if (is_threshold) {
             if (!complexity_class_parse(value, &opts->threshold)) {
                 fprintf(stderr, "Error: Unknown threshold '%s'\n", value);
                 return false;
             }
+            opts->has_threshold = true;
         } else if (strcmp(value, "terminal") == 0) {
             opts->format = FORMAT_TERMINAL;
         } else if (strcmp(value, "html") == 0) {
@@ -168,9 +179,24 @@ static bool write_report(AnalysisReport *report, const Options *opts)
     return ok;
 }
 
+/* A file named with --config must exist; the default one may be missing. */
+static bool load_config(AnalysisConfig *config, const char *path)
+{
+    if (!path) {
+        path = DEFAULT_CONFIG_FILE;
+        FILE *fp = fopen(path, "rb");
+        if (!fp && errno == ENOENT) return true;
+        if (fp) fclose(fp);
+    }
+    char error[1024];
+    if (config_load_file(config, path, error, sizeof(error))) return true;
+    fprintf(stderr, "Error: %s\n", error);
+    return false;
+}
+
 static int analyze(const char *prog, int argc, char *argv[])
 {
-    Options opts = { .format = FORMAT_TERMINAL, .threshold = COMPLEXITY_O_N_SQUARED };
+    Options opts = { .format = FORMAT_TERMINAL };
     if (!parse_options(argc, argv, &opts)) {
         fprintf(stderr, "Run '%s --help' for usage.\n", prog);
         return EXIT_FAILED;
@@ -187,10 +213,11 @@ static int analyze(const char *prog, int argc, char *argv[])
     }
     config->verbose = opts.verbose;
     config->report_format = opts.format;
-    config->complexity_warning_threshold = opts.threshold;
-    /* A looser threshold must also relax the level called critical. */
-    if (complexity_class_compare(opts.threshold, config->complexity_critical_threshold) >= 0)
-        config->complexity_critical_threshold = (ComplexityClass)(opts.threshold + 1);
+    if (!load_config(config, opts.config_path)) {
+        config_free(config);
+        return EXIT_FAILED;
+    }
+    if (opts.has_threshold) config_set_threshold(config, opts.threshold);
 
     int status = EXIT_FAILED;
     errno = 0;
@@ -207,7 +234,7 @@ static int analyze(const char *prog, int argc, char *argv[])
         if (parse_errors > 0 && analysis_total_functions(report) == 0) {
             fprintf(stderr, "Error: '%s' could not be parsed as C\n", opts.path);
         } else {
-            status = analysis_exceeds_threshold(report, opts.threshold)
+            status = analysis_exceeds_threshold(report, config->complexity_warning_threshold)
                 ? EXIT_EXCEEDED : EXIT_CLEAN;
         }
     }
