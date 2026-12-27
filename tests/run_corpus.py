@@ -7,6 +7,7 @@ tests/corpus/*.c            // EXPECT <function> <class> | why
                             // PARSES (no syntax errors may be reported)
 tests/corpus/detectors/*.c  // EXPECT_PATTERN <name|none>
                             // EXPECT_DEAD <number of unreachable statements>
+tests/corpus/projects/*/    the same marks, always with the path; one run for each folder
 tests/corpus/embedded/*.c   // RULE <name>[: <call path>], on the line of the finding
                             Any finding without such a mark fails.
                             // SUGGESTS <text> after it must be in the suggestion
@@ -92,6 +93,20 @@ def main():
                    if not any(line == n and text in said for line, said in advice)]
         if suggests:
             check(stem + ":suggestions", "-", "; ".join(missing) or "-")
+
+    # Each folder is analyzed in one run, in both orders of its files
+    for folder in sorted(glob.glob(HERE + "/corpus/projects/*/")):
+        files = sorted(glob.glob(folder + "*.[ch]"))
+        marks = [f"{os.path.basename(path)}:{n}:{rule}:{call_path}" for path in files
+                 for n, line in enumerate(open(path, encoding="utf-8"), 1)
+                 for rule, call_path in re.findall(r"// RULE (\w+): (.+?)\s*$", line)]
+        for order, paths in (("", files), (":reversed", files[::-1])):
+            run = subprocess.run([exe, "analyze", *paths, "--format", "json"],
+                                 capture_output=True, text=True, timeout=20)
+            got = [f"{os.path.basename(f['path'])}:{p['lineno']}:{p['name']}:{p.get('call_path', '')}"
+                   for f in json.loads(run.stdout or '{"files": []}')["files"]
+                   for fn in f["functions"] for p in fn["anti_patterns"]]
+            check(os.path.basename(folder[:-1]) + order, "; ".join(sorted(marks)), "; ".join(sorted(got)))
 
     print(f"=== Corpus: {total - failed - known} right, {known} known limits, {failed} failed ===")
     return failed > 0

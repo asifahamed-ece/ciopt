@@ -144,19 +144,25 @@ CiOpt also warns about recursion with no path that ends it, and recursion that s
 | `task_returns` | critical | A function passed to `xTaskCreate` or a similar call that can return |
 | `missing_volatile` | warning | A loop waits for a variable that an interrupt changes, but the variable is not `volatile`, so the compiler may read it only once |
 
-Calls from a handler to other functions in the same file are followed, and the report shows the path. CiOpt treats these as interrupt handlers:
+The three `isr_` rules follow calls from a handler to other functions, also in other files of the same run, and the report shows the path:
+
+```
+Call path: EXTI0_IRQHandler (stm32_it.c) -> log_event (log.c) -> printf
+```
+
+So analyze the whole project at once, for example `ciopt analyze Core Drivers`. CiOpt treats these as interrupt handlers:
 
 - Names ending in `_IRQHandler`, and `SysTick_Handler`, `PendSV_Handler` and `SVC_Handler`
 - STM32 HAL callbacks (`HAL_*Callback`), except a few Ethernet and UART abort callbacks that can also run in a task
 - Functions defined with `ISR(...)` or an `interrupt` attribute
-- Functions passed in the same file to `gpio_isr_handler_add`, `gpio_isr_register`, `esp_intr_alloc`, `esp_intr_alloc_intrstatus`, `attachInterrupt`, `irq_set_exclusive_handler` or `irq_add_shared_handler`
+- Functions passed to `gpio_isr_handler_add`, `gpio_isr_register`, `esp_intr_alloc`, `esp_intr_alloc_intrstatus`, `attachInterrupt`, `irq_set_exclusive_handler` or `irq_add_shared_handler`
 - Names listed under `isr_handlers` in the [configuration file](#configuration-file)
 
 `IRAM_ATTR` alone does not make a function a handler, and neither does being a FreeRTOS or `esp_timer` timer callback.
 
-CiOpt reports only what the file itself shows to be a mistake, so some real mistakes are missed:
+CiOpt reports only what the code itself shows to be a mistake, so some real mistakes are missed:
 
-- **One file at a time.** Handlers registered in another file, and mistakes inside functions of other files, are not seen. Neither are calls through function pointers.
+- **Other files.** A call to another file is followed only if exactly one file of the run defines that function and no file has a macro of that name. If you analyze several projects or boards at once, many names exist more than once, so analyze them one at a time. `blocking_in_critical`, `task_returns`, `missing_volatile` and the complexity look at one file only, and VS Code analyzes only the open file. Calls through function pointers are not followed.
 - **Code that asks where it runs.** Nothing is reported under a test such as `xPortInIsrContext()`, `xPortIsInsideInterrupt()` or `__get_IPSR()`, or after one that returns. This also works when the test is in a macro.
 - **Helpers with arguments.** When a condition in a helper depends on one of its parameters, the calls it decides about are not reported. After `if (!wait) return;` that is the rest of the helper.
 - **Waiting times.** Where a timeout of 0 would be fine, a call is reported only if the timeout is certainly not 0: a nonzero number, `portMAX_DELAY`, `osWaitForever`, `pdMS_TO_TICKS()` of a nonzero number, or a macro of the file that is one of these.

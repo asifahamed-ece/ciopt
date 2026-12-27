@@ -37,13 +37,15 @@ static bool _is_handler_name(const char *name)
            strncmp(name, "HAL_UART_Abort", 14) != 0 && !strstr(name, "Register");
 }
 
+/* Calls that register a handler */
+static const FunctionTaker _registrations[] = {
+    { "gpio_isr_handler_add", 1 }, { "gpio_isr_register", 0 }, { "esp_intr_alloc", 2 },
+    { "esp_intr_alloc_intrstatus", 4 }, { "attachInterrupt", 1 },
+    { "irq_set_exclusive_handler", 1 }, { "irq_add_shared_handler", 1 },
+};
+
 void find_handlers(const FileIndex *index, void (*found)(int function, void *ctx), void *ctx)
 {
-    static const FunctionTaker registrations[] = {
-        { "gpio_isr_handler_add", 1 }, { "gpio_isr_register", 0 }, { "esp_intr_alloc", 2 },
-        { "esp_intr_alloc_intrstatus", 4 }, { "attachInterrupt", 1 },
-        { "irq_set_exclusive_handler", 1 }, { "irq_add_shared_handler", 1 },
-    };
     const AnalysisConfig *config = index->config;
     for (size_t i = 0; i < index->count; i++) {
         const EmbeddedFunction *function = &index->functions[i];
@@ -52,7 +54,25 @@ void find_handlers(const FileIndex *index, void (*found)(int function, void *ctx
                     config->isr_handlers_count))
             found((int)i, ctx);
     }
-    find_passed_functions(index, registrations, COUNT_OF(registrations), found, ctx);
+    find_passed_functions(index, _registrations, COUNT_OF(_registrations), found, ctx);
+}
+
+typedef struct {
+    const FileIndex *index;
+    void (*found)(const char *name, void *ctx);
+    void *ctx;
+} Outside;
+
+static void _found_outside(const char *name, void *ctx)
+{
+    const Outside *outside = (const Outside *)ctx;
+    if (find_function(outside->index, name) < 0) outside->found(name, outside->ctx);
+}
+
+void find_outside_handlers(const FileIndex *index, void (*found)(const char *name, void *ctx), void *ctx)
+{
+    Outside outside = { index, found, ctx };
+    find_passed_names(index, _registrations, COUNT_OF(_registrations), _found_outside, &outside);
 }
 
 /* =========================================================================

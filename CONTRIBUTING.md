@@ -36,6 +36,7 @@ The interrupt and RTOS checks are in these files of `analyzer/`:
 | File | Contents |
 |---|---|
 | `embedded_rules.c` | Runs the checks on one file |
+| `call_graph.c` | Links the summaries of all files and reports what runs in an interrupt |
 | `embedded_index.c` | What the checks share: the functions and calls of the file, and the values of conditions and timeouts |
 | `macro_calls.c` | What a macro of the file calls (the macros come from `parser/macro_table.c`) |
 | `interrupt_calls.c` | `isr_unsafe_call`, `isr_mutex` and `isr_slow_call` |

@@ -23,6 +23,10 @@ typedef struct {
  * name, its attributes, the settings, or a call that registers it. */
 void find_handlers(const FileIndex *index, void (*found)(int function, void *ctx), void *ctx);
 
+/* Call found(name, ctx) for each function of another file that this file
+ * registers as a handler. */
+void find_outside_handlers(const FileIndex *index, void (*found)(const char *name, void *ctx), void *ctx);
+
 /* One entry per function, or NULL when out of memory. */
 Reach *find_reach(const FileIndex *index);
 

@@ -18,21 +18,19 @@ The interrupt checks, baselines, SARIF, editor underlines, the GitHub Action and
 
 ## Next: interrupt and RTOS checks
 
-`isr_unsafe_call`, `isr_mutex`, `isr_slow_call`, `blocking_in_critical`, `task_returns` and `missing_volatile` look at one file at a time. Still open:
+The `isr_` rules follow calls between files (see [the design notes](docs/design/0.5-calls-across-files.md)). `blocking_in_critical`, `task_returns` and `missing_volatile` look at one file at a time. Still open:
 
-### 1. Follow calls across files
+### 1. The other rules across files
 
-A handler often reaches a forbidden call through a function in another file. These rules, and the complexity results, need to follow it there. This is the next feature:
-
-- Read all files of a run first, then check them together
-- Keep `static` functions of different files apart
-- Stay silent when two files define the same function, as projects with several boards do
-- Name the file of each step in the call path
-- Keep the results the same in any order of files, and measure time and memory on a large project
+- `task_returns`: tasks are often created in another file
+- `missing_volatile`: a flag that a handler in another file sets
+- `isr_mutex`: a mutex that another file creates
+- Complexity: a function in another file counts as `O(1)`
+- VS Code analyzes only the open file, so it does not see calls into other files
 
 ### 2. Interrupt priorities
 
-On Cortex-M, a handler that calls a `FromISR` function must not have a more urgent priority than `configMAX_SYSCALL_INTERRUPT_PRIORITY`. Compare the priorities given to `HAL_NVIC_SetPriority` or `NVIC_SetPriority` with `FreeRTOSConfig.h`. This needs step 1, because the setting is in another file.
+On Cortex-M, a handler that calls a `FromISR` function must not have a more urgent priority than `configMAX_SYSCALL_INTERRUPT_PRIORITY`. Compare the priorities given to `HAL_NVIC_SetPriority` or `NVIC_SetPriority` with `FreeRTOSConfig.h`. The setting is in another file, so this uses the links between files.
 
 ### 3. More about missing `volatile`
 
@@ -48,7 +46,6 @@ List each loop in a handler and whether its number of passes is fixed or grows w
 
 ## Analysis gaps
 
-- Follow calls across files, as above; today a function in another file counts as `O(1)`
 - Loops hidden in macros, such as `list_for_each`
 - Loops built from `goto`, now reported as `Unknown`
 - Detectors that were once described but never written: unsafe `strcpy`/`sprintf`, missing `NULL` check after `malloc`, `malloc` in loops, unused variables

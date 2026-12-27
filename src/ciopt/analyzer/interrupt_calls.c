@@ -1,13 +1,12 @@
 #include "embedded_index.h"
 #include "handler_reach.h"
 #include "control_flow.h"
-#include "../utils/string_builder.h"
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define MAX_TWINS 8
-#define MAX_PATH_NAMES 10
 #define MAX_HANDLE_NAME 256
 
 /* =========================================================================
@@ -125,40 +124,22 @@ static const struct { const char *name; size_t timeout; } _allowed_without_wait[
 };
 
 /* =========================================================================
- * The walk from the handlers through the functions they call
+ * The walk through each function, as if it ran in an interrupt
  * ========================================================================= */
 
 typedef struct {
-    bool seen;
-    bool uncertain;             /* came through one of several definitions */
-    int caller;                 /* the function that led here, or -1 for a handler */
-    int handler;                /* the function the path starts with */
-    int depth;
-} Visit;
-
-typedef struct {
     FileIndex *index;
+    FileCalls *calls;           /* the summary that is filled in */
     HashMap *handles;           /* semaphore handle -> HandleKind */
-    Visit *visits;              /* per function */
-    int *queue;                 /* functions in the order they were reached */
-    size_t count;
 } Scan;
 
 typedef struct {
     Scan *scan;
-    int id;
     const EmbeddedFunction *function;
+    FunctionCalls *calls;
     bool stopped;               /* the rest may not run in an interrupt */
+    ConditionSet conditions;    /* they decide whether this part runs */
 } Walk;
-
-/* The first visit has the shortest path, because the queue is in that order. */
-static void _add_visit(Scan *scan, int function, Visit visit)
-{
-    if (scan->visits[function].seen) return;
-    visit.seen = true;
-    scan->visits[function] = visit;
-    scan->queue[scan->count++] = function;
-}
 
 static bool _calls_name(const FileIndex *index, const EmbeddedFunction *function, const char *name)
 {
@@ -180,15 +161,12 @@ static bool _twins_agree(const FileIndex *index, const EmbeddedFunction *functio
     return true;
 }
 
-static void _follow_call(Walk *w, const CallSite *site)
+static void _note_call(Walk *w, const CallSite *site, const char *outside)
 {
-    const FileIndex *index = w->scan->index;
-    Visit visit = w->scan->visits[w->id];
-    visit.caller = w->id;
-    visit.depth++;
-    visit.uncertain = visit.uncertain || !_twins_agree(index, w->function, site->name);
-    for (int i = site->target; i >= 0; i = index->functions[i].next_same)
-        if (!visit.uncertain || !index->functions[i].has_twin) _add_visit(w->scan, i, visit);
+    bool uncertain = !_twins_agree(w->scan->index, w->function, site->name);
+    if (!function_calls_add_step(w->calls, (CallStep){ site->target, (char *)outside, uncertain,
+                                                       w->conditions }))
+        w->scan->index->failed = true;
 }
 
 /* =========================================================================
@@ -311,39 +289,18 @@ static void _find_mutexes(Scan *scan)
 }
 
 /* =========================================================================
- * Reporting a call
+ * Judging a call
  * ========================================================================= */
-
-/* "handler -> helper -> call". Long paths keep only the handler and the end. */
-static StringBuilder *_call_path(const Scan *scan, int function, const char *call)
-{
-    StringBuilder *path = sb_create();
-    const char *names[MAX_PATH_NAMES];
-    size_t count = 0, limit = MAX_PATH_NAMES;
-    const EmbeddedFunction *functions = scan->index->functions;
-    bool ok = path != NULL;
-    if (!ok) return NULL;
-    if (scan->visits[function].depth >= MAX_PATH_NAMES) {
-        ok = sb_appendf(path, "%s -> ... -> ", functions[scan->visits[function].handler].name) == 0;
-        limit--;
-    }
-    for (int i = function; i >= 0 && count < limit; i = scan->visits[i].caller)
-        names[count++] = functions[i].name;
-    while (ok && count > 0) ok = sb_appendf(path, "%s -> ", names[--count]) == 0;
-    if (ok && sb_append(path, call) == 0) return path;
-    sb_free(path, NULL);
-    return NULL;
-}
 
 static void _report(Walk *w, const CallSite *site, const char *rule, PatternSeverity severity,
                     const char *description, const char *suggestion)
 {
-    StringBuilder *path = _call_path(w->scan, w->id, site->name);
-    if (!path) { w->scan->index->failed = true; return; }
-    report_finding(w->scan->index, (size_t)w->id, rule, severity,
-                   site->node->lineno, site->node->end_lineno, description, suggestion,
-                   sb_to_string(path));
-    sb_free(path, NULL);
+    InterruptIssue issue = {
+        .rule = rule, .severity = severity, .lineno = site->node->lineno,
+        .end_lineno = site->node->end_lineno, .description = (char *)description,
+        .advice = suggestion, .call = (char *)site->name,
+        .conditions = w->conditions };
+    if (!function_calls_add_issue(w->calls, issue)) w->scan->index->failed = true;
 }
 
 static bool _uses_mutex(const Walk *w, const CallSite *site)
@@ -368,7 +325,8 @@ static void _report_unsafe(Walk *w, const CallSite *site, const char *name, cons
     _report(w, site, "isr_unsafe_call", PATTERN_CRITICAL, description, advice);
 }
 
-static void _check_api(Walk *w, const CallSite *site)
+/* Returns false for a function that CiOpt knows nothing about. */
+static bool _check_api(Walk *w, const CallSite *site)
 {
     char description[256];
     if (_uses_mutex(w, site)) {
@@ -376,25 +334,27 @@ static void _check_api(Walk *w, const CallSite *site)
                  "%s() in an interrupt - only a task can own a mutex", site->api);
         _report(w, site, "isr_mutex", PATTERN_CRITICAL, description,
                 "Use a binary semaphore, or let a task do the work that needs the mutex.");
-        return;
+        return true;
     }
     for (size_t i = 0; i < COUNT_OF(_calls); i++) {
         if (!matches_name(_calls[i].name, site->api)) continue;
         if (!_calls[i].slow) {
             _report_unsafe(w, site, site->api, _calls[i].advice);
-            return;
+            return true;
         }
         snprintf(description, sizeof(description), "%s() in an interrupt - %s",
                  site->api, _calls[i].slow);
         _report(w, site, "isr_slow_call", PATTERN_WARNING, description, _calls[i].advice);
-        return;
+        return true;
     }
     for (size_t i = 0; i < COUNT_OF(_allowed_without_wait); i++) {
-        if (strcmp(site->api, _allowed_without_wait[i].name) != 0 ||
-            !waits(w->scan->index, w->function, site, _allowed_without_wait[i].timeout)) continue;
+        if (strcmp(site->api, _allowed_without_wait[i].name) != 0) continue;
+        if (!waits(w->scan->index, w->function, site, _allowed_without_wait[i].timeout)) return true;
         snprintf(description, sizeof(description), "%s() must not wait in an interrupt", site->api);
         _report(w, site, "isr_unsafe_call", PATTERN_CRITICAL, description, "Use a timeout of 0.");
+        return true;
     }
+    return false;
 }
 
 static bool _is_return(const char *word, bool is_call)
@@ -430,13 +390,13 @@ static void _check_call(Walk *w, const CioptNode *node)
     const char *const *unsafe = (const char *const *)config->isr_unsafe_calls;
     CallSite site = resolve_call(w->scan->index, w->function, node);
     if (site.target >= 0)
-        _follow_call(w, &site);
+        _note_call(w, &site, NULL);
     else if (name_in(site.name, unsafe, config->isr_unsafe_calls_count))
         _report_unsafe(w, &site, site.name, ADVICE_TASK);
     else if (name_in(site.api, unsafe, config->isr_unsafe_calls_count))
         _report_unsafe(w, &site, site.api, ADVICE_TASK);
-    else if (site.api)
-        _check_api(w, &site);
+    else if (site.api && !_check_api(w, &site))
+        _note_call(w, &site, site.api);
     if (site.is_macro && _guards_the_rest(w->scan->index, node->type == CIOPT_NODE_CALL
             ? node->data.call.name : node->data.identifier.name)) w->stopped = true;
 }
@@ -444,6 +404,33 @@ static void _check_call(Walk *w, const CioptNode *node)
 /* =========================================================================
  * Which parts of a function run in an interrupt
  * ========================================================================= */
+
+/* A function of another file may be the one that asks whether an interrupt is
+ * running. That is known when all files have been read. */
+typedef struct {
+    const Walk *walk;
+    ConditionSet set;
+} ConditionSearch;
+
+static void _note_condition(CioptNode *node, void *ctx)
+{
+    ConditionSearch *search = (ConditionSearch *)ctx;
+    const Walk *w = search->walk;
+    if (node->type == CIOPT_NODE_CALL) {
+        CallSite site = resolve_call(w->scan->index, w->function, node);
+        int at = site.api ? call_names_add(&w->calls->conditions, &w->calls->condition_count, site.api) : 0;
+        if (at < 0) w->scan->index->failed = true;
+        else if (site.api) search->set |= CONDITION_BIT(at);
+    }
+    ciopt_node_visit_children(node, _note_condition, ctx);
+}
+
+static ConditionSet _conditions_in(const Walk *w, CioptNode *condition)
+{
+    ConditionSearch search = { w, 0 };
+    if (condition) _note_condition(condition, &search);
+    return search.set;
+}
 
 typedef enum { RUNS_MAYBE, RUNS_ALWAYS, RUNS_NEVER, RUNS_UNPROVEN } Outcome;
 
@@ -453,7 +440,7 @@ static Outcome _outcome(const Walk *w, CioptNode *condition)
 {
     if (!condition) return RUNS_MAYBE;
     if (tests_context(w->scan->index, w->function, condition)) return RUNS_UNPROVEN;
-    if (w->scan->visits[w->id].depth > 0 && depends_on_parameter(w->function, condition))
+    if (!w->calls->is_handler && depends_on_parameter(w->function, condition))
         return RUNS_UNPROVEN;
     Value value = evaluate(w->function, condition);
     if (value.kind == VALUE_UNPROVEN) return RUNS_UNPROVEN;
@@ -467,11 +454,15 @@ static bool _leaves_function(CioptNode *node, void *ctx)
     return node->type == CIOPT_NODE_RETURN || node->type == CIOPT_NODE_GOTO;
 }
 
+static bool _may_leave(CioptNode *node)
+{
+    return ciopt_any_node(node, _leaves_function, NULL) || ciopt_never_continues(node);
+}
+
 /* Code that may not run at all. If it can leave, the rest may not run either. */
 static void _skip(Walk *w, CioptNode *node)
 {
-    if (ciopt_any_node(node, _leaves_function, NULL) || ciopt_never_continues(node))
-        w->stopped = true;
+    if (_may_leave(node)) w->stopped = true;
 }
 
 static void _walk(CioptNode *node, void *ctx);
@@ -479,6 +470,15 @@ static void _walk(CioptNode *node, void *ctx);
 static void _walk_if_present(Walk *w, CioptNode *node)
 {
     if (node) _walk(node, w);
+}
+
+/* Code that runs only under these conditions. If it can leave, so does the rest. */
+static void _walk_guarded(Walk *w, ConditionSet conditions, CioptNode *node)
+{
+    ConditionSet before = w->conditions;
+    w->conditions |= conditions;
+    _walk_if_present(w, node);
+    if (!_may_leave(node)) w->conditions = before;
 }
 
 static void _walk_choice(Walk *w, CioptNode *condition, CioptNode *yes, CioptNode *no)
@@ -490,10 +490,11 @@ static void _walk_choice(Walk *w, CioptNode *condition, CioptNode *yes, CioptNod
         _skip(w, no);
         return;
     }
-    if (outcome != RUNS_NEVER) _walk_if_present(w, yes);
+    ConditionSet conditions = _conditions_in(w, condition);
+    if (outcome != RUNS_NEVER) _walk_guarded(w, conditions, yes);
     bool stopped = w->stopped;
     w->stopped = false;
-    if (outcome != RUNS_ALWAYS) _walk_if_present(w, no);
+    if (outcome != RUNS_ALWAYS) _walk_guarded(w, conditions, no);
     w->stopped = w->stopped || stopped;
 }
 
@@ -544,7 +545,8 @@ static void _walk(CioptNode *node, void *ctx)
             if (_outcome(w, node->data.switch_stmt.value) == RUNS_UNPROVEN)
                 _skip(w, node->data.switch_stmt.body);
             else
-                _walk_if_present(w, node->data.switch_stmt.body);
+                _walk_guarded(w, _conditions_in(w, node->data.switch_stmt.value),
+                              node->data.switch_stmt.body);
             return;
         case CIOPT_NODE_FOR:
             _walk_if_present(w, node->data.for_loop.init);
@@ -561,35 +563,69 @@ static void _walk(CioptNode *node, void *ctx)
 }
 
 /* =========================================================================
- * Interrupt handlers
+ * The summary of a file
  * ========================================================================= */
 
-static void _add_handler(int function, void *ctx)
+static void _mark_handler(int function, void *ctx)
 {
-    Scan *scan = (Scan *)ctx;
-    Visit visit = { .caller = -1, .handler = function };
-    _add_visit(scan, function, visit);
+    ((FileCalls *)ctx)->functions[function].is_handler = true;
 }
 
-void check_interrupt_calls(FileIndex *index)
+static void _add_outside_handler(const char *name, void *ctx)
 {
-    Scan scan = { 0 };
-    scan.index = index;
-    scan.handles = hashmap_create(0);
-    scan.visits = (Visit *)calloc(index->count, sizeof(Visit));
-    scan.queue = (int *)malloc(index->count * sizeof(int));
-    if (scan.handles && scan.visits && scan.queue) {
-        find_handlers(index, _add_handler, &scan);
-        if (scan.count > 0) _find_mutexes(&scan);
-        for (size_t i = 0; i < scan.count && !index->failed; i++) {
-            int id = scan.queue[i];
-            Walk walk = { &scan, id, &index->functions[id], false };
-            _walk_if_present(&walk, walk.function->node->data.func_def.body);
-        }
-    } else {
-        index->failed = true;
+    Scan *scan = (Scan *)ctx;
+    if (call_names_add(&scan->calls->handlers, &scan->calls->handler_count, name) < 0)
+        scan->index->failed = true;
+}
+
+static bool _is_header(const char *path)
+{
+    size_t length = strlen(path);
+    return length > 2 && path[length - 2] == '.' && (path[length - 1] == 'h' || path[length - 1] == 'H');
+}
+
+static void _describe_functions(Scan *scan)
+{
+    const FileIndex *index = scan->index;
+    bool is_header = _is_header(scan->calls->path);
+    for (size_t i = 0; i < index->count; i++) {
+        const EmbeddedFunction *from = &index->functions[i];
+        FunctionCalls *to = &scan->calls->functions[i];
+        to->name = strdup(from->name);
+        if (!to->name) scan->index->failed = true;
+        to->patterns = index->patterns[i];
+        to->next_same = from->next_same;
+        to->has_twin = from->has_twin;
+        to->tests_context = from->tests_context;
+        to->is_visible = *from->name && (is_header || !from->node->data.func_def.is_static);
+    }
+}
+
+/* A macro in capitals is not mistaken for a function. That leaves out the
+ * thousands of register names in vendor headers. */
+static void _note_macros(Scan *scan)
+{
+    const CioptNode *program = scan->index->program;
+    for (size_t i = 0; i < program->data.program.macros_count; i++) {
+        const char *name = program->data.program.macros[i].name;
+        const char *p = name;
+        while (*p && !islower((unsigned char)*p)) p++;
+        if (*p && hashmap_put(scan->calls->macros, name, scan) != 0) scan->index->failed = true;
+    }
+}
+
+void summarize_interrupt_calls(FileIndex *index, FileCalls *calls)
+{
+    Scan scan = { index, calls, hashmap_create(0) };
+    if (!scan.handles) { index->failed = true; return; }
+    _describe_functions(&scan);
+    _note_macros(&scan);
+    find_handlers(index, _mark_handler, calls);
+    find_outside_handlers(index, _add_outside_handler, &scan);
+    _find_mutexes(&scan);
+    for (size_t i = 0; i < index->count && !index->failed; i++) {
+        Walk walk = { &scan, &index->functions[i], &calls->functions[i], false, 0 };
+        _walk_if_present(&walk, walk.function->node->data.func_def.body);
     }
     hashmap_free(scan.handles, NULL);
-    free(scan.visits);
-    free(scan.queue);
 }

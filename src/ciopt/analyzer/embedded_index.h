@@ -6,6 +6,7 @@
 #include "../config.h"
 #include "../parser/ast.h"
 #include "../utils/hashmap.h"
+#include "call_graph.h"
 #include "pattern_matcher.h"
 
 #ifdef __cplusplus
@@ -85,6 +86,10 @@ typedef struct {
 void find_passed_functions(const FileIndex *index, const FunctionTaker *takers, size_t count,
                            void (*found)(int function, void *ctx), void *ctx);
 
+/* The same, by name, also for functions that this file does not define. */
+void find_passed_names(const FileIndex *index, const FunctionTaker *takers, size_t count,
+                       void (*found)(const char *name, void *ctx), void *ctx);
+
 /* What a call, or a macro without parameters that is one, calls. */
 CallSite resolve_call(FileIndex *index, const EmbeddedFunction *function, const CioptNode *node);
 
@@ -125,7 +130,7 @@ void report_finding(FileIndex *index, size_t function, const char *rule, Pattern
                     const char *suggestion, const char *call_path);
 
 /* The rules. Memory problems are recorded in index->failed. */
-void check_interrupt_calls(FileIndex *index);
+void summarize_interrupt_calls(FileIndex *index, FileCalls *calls);
 void check_critical_sections(FileIndex *index);
 void check_task_returns(FileIndex *index);
 void check_missing_volatile(FileIndex *index);

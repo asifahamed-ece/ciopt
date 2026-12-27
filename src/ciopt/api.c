@@ -4,6 +4,7 @@
 #include "analyzer/complexity_estimator.h"
 #include "analyzer/pattern_matcher.h"
 #include "analyzer/dead_code_detector.h"
+#include "analyzer/call_graph.h"
 #include "analyzer/embedded_rules.h"
 #include "analyzer/suppression.h"
 #include "analyzer/data_structure_analyzer.h"
@@ -55,33 +56,41 @@ static char *_relative_to_base(const char *filepath, const char *base)
     return relative;
 }
 
-/* Settle what is reported for a function, now that all checks have run */
-static bool _finish_function(FunctionReport *func, const SourceFile *sf, const uint64_t *line_hashes,
-                             const Suppressions *suppressions, AnalysisConfig *config,
-                             const char *fingerprint_path)
+/* What is still needed of a file after its text and syntax tree are gone */
+typedef struct {
+    FileReport *report;         /* not owned */
+    Suppressions *suppressions;
+    uint64_t *line_hashes;
+    char *fingerprint_path;
+    FileCalls *calls;
+} PendingFile;
+
+static void _pending_free(PendingFile *file)
 {
-    bool need_path = config->fingerprint_base != NULL || config->baseline == NULL;
-    suppressions_apply(suppressions, config, func->patterns, func->dead_code);
-    bool ok = line_hashes &&
-              findings_collect(func, config, line_hashes, sf->line_count) == 0;
-    if (ok && config->baseline)
-        ok = baseline_apply(config->baseline, sf->path, func) == 0;
-    if (ok && need_path && !fingerprint_path) ok = false;
-    if (ok && fingerprint_path) findings_set_fingerprints(func, fingerprint_path);
-    func->severity = determine_severity(func, config);
-    return ok;
+    suppressions_free(file->suppressions);
+    free(file->line_hashes);
+    free(file->fingerprint_path);
+    file_calls_free(file->calls);
 }
 
-/* functions[i] belongs to the i-th function of the file; entries may be NULL. */
-static void _finish_functions(FileReport *fr, CioptNode *ast, const SourceFile *sf,
-                              FunctionReport **functions, size_t count, AnalysisConfig *config)
+static bool _needs_fingerprint_path(const AnalysisConfig *config)
+{
+    return config->fingerprint_base != NULL || config->baseline == NULL;
+}
+
+/* functions[i] belongs to the i-th function of the file; entries may be NULL.
+ * They move to the report. */
+static PendingFile _prepare_file(FileReport *fr, CioptNode *ast, const SourceFile *sf,
+                                 FunctionReport **functions, size_t count, AnalysisConfig *config)
 {
     PatternAnalysis **patterns = (PatternAnalysis **)calloc(count + 1, sizeof(*patterns));
-    Suppressions *suppressions = suppressions_read(sf->content, sf->content_len);
-    uint64_t *line_hashes = findings_hash_lines(sf->content, sf->content_len, sf->line_count);
-    bool need_path = config->fingerprint_base != NULL || config->baseline == NULL;
-    char *fingerprint_path = need_path ? _relative_to_base(sf->path, config->fingerprint_base) : NULL;
-    bool ok = patterns && suppressions && (!need_path || fingerprint_path);
+    PendingFile file = { .report = fr };
+    file.suppressions = suppressions_read(sf->content, sf->content_len);
+    file.line_hashes = findings_hash_lines(sf->content, sf->content_len, sf->line_count);
+    if (_needs_fingerprint_path(config))
+        file.fingerprint_path = _relative_to_base(sf->path, config->fingerprint_base);
+    bool ok = patterns && file.suppressions && file.line_hashes &&
+              (file.fingerprint_path || !_needs_fingerprint_path(config));
     for (size_t i = 0; i < count; i++) ok = ok && functions[i] && functions[i]->name;
 
     if (patterns && config->detect_embedded_issues) {
@@ -91,26 +100,49 @@ static void _finish_functions(FileReport *fr, CioptNode *ast, const SourceFile *
                 functions[i]->patterns = pattern_analysis_create(functions[i]->name);
             patterns[i] = functions[i]->patterns;
         }
-        if (detect_embedded_issues(ast, config, patterns, count) != 0) ok = false;
-    }
-    for (size_t i = 0; i < count; i++) {
-        if (!functions[i]) continue;
-        if (!_finish_function(functions[i], sf, line_hashes, suppressions, config,
-                              fingerprint_path)) ok = false;
-        if (file_report_add_function(fr, functions[i]) != 0) {
-            function_report_free(functions[i]);
+        file.calls = file_calls_create(sf->path, count);
+        if (!file.calls || detect_embedded_issues(ast, config, patterns, count, file.calls) != 0) {
             ok = false;
+            file_calls_free(file.calls);        /* it may point to functions that are freed below */
+            file.calls = NULL;
         }
     }
+    for (size_t i = 0; i < count; i++) {
+        if (!functions[i] || file_report_add_function(fr, functions[i]) == 0) continue;
+        function_report_free(functions[i]);
+        ok = false;
+        file_calls_free(file.calls);
+        file.calls = NULL;
+    }
     if (!ok) file_report_add_error(fr, "Out of memory during analysis");
-    suppressions_free(suppressions);
-    free(line_hashes);
-    free(fingerprint_path);
     free(patterns);
+    return file;
 }
 
-/* Analyze a single source file */
-static FileReport *_analyze_file(SourceFile *sf, AnalysisConfig *config)
+/* Settle what is reported for a function, now that all checks have run */
+static bool _finish_function(FunctionReport *func, const PendingFile *file, AnalysisConfig *config)
+{
+    suppressions_apply(file->suppressions, config, func->patterns, func->dead_code);
+    bool ok = file->line_hashes &&
+              findings_collect(func, config, file->line_hashes, file->report->line_count) == 0;
+    if (ok && config->baseline)
+        ok = baseline_apply(config->baseline, file->report->filepath, func) == 0;
+    if (ok && file->fingerprint_path) findings_set_fingerprints(func, file->fingerprint_path);
+    func->severity = determine_severity(func, config);
+    return ok;
+}
+
+static void _finish_file(PendingFile *file, AnalysisConfig *config)
+{
+    FileReport *fr = file->report;
+    bool ok = true;
+    for (size_t i = 0; i < fr->functions_count; i++)
+        if (!_finish_function(fr->functions[i], file, config)) ok = false;
+    if (!ok) file_report_add_error(fr, "Out of memory during analysis");
+}
+
+/* Analyze a single source file. What is left to do goes to pending. */
+static FileReport *_analyze_file(SourceFile *sf, AnalysisConfig *config, PendingFile *pending)
 {
     if (!sf || !config) return NULL;
 
@@ -156,7 +188,7 @@ static FileReport *_analyze_file(SourceFile *sf, AnalysisConfig *config)
         next++;
     }
     free(results);
-    if (functions) _finish_functions(fr, ast, sf, functions, count, config);
+    if (functions) *pending = _prepare_file(fr, ast, sf, functions, count, config);
     free(functions);
 
     ciopt_node_free(ast);
@@ -176,6 +208,9 @@ typedef struct {
     AnalysisConfig *owned;      /* default settings, if the caller gave none */
     AnalysisReport *report;
     HashMap *seen;              /* file id -> FileReport */
+    PendingFile *pending;       /* one per file in the report */
+    size_t pending_count;
+    size_t pending_capacity;
     double start;
 } Run;
 
@@ -186,9 +221,27 @@ typedef struct {
     size_t parse_errors;
 } Found;
 
+/* Follow the calls between all files, then settle each file. */
+static void _finish_files(Run *run)
+{
+    size_t count = 0;
+    FileCalls **calls = (FileCalls **)calloc(run->pending_count + 1, sizeof(FileCalls *));
+    for (size_t i = 0; calls && i < run->pending_count; i++)
+        if (run->pending[i].calls) calls[count++] = run->pending[i].calls;
+    bool ok = calls && report_interrupt_calls(calls, count) == 0;
+    free(calls);
+    for (size_t i = 0; i < run->pending_count; i++) {
+        if (!ok) file_report_add_error(run->pending[i].report, "Out of memory during analysis");
+        _finish_file(&run->pending[i], run->config);
+    }
+}
+
 /* Frees everything but the report */
 static AnalysisReport *_end_run(Run *run, bool ok)
 {
+    if (ok) _finish_files(run);
+    for (size_t i = 0; i < run->pending_count; i++) _pending_free(&run->pending[i]);
+    free(run->pending);
     if (ok) {
         run->report->analysis_duration_ms = _now_ms() - run->start;
     } else {
@@ -202,6 +255,7 @@ static AnalysisReport *_end_run(Run *run, bool ok)
 
 static bool _start_run(Run *run, AnalysisConfig *config)
 {
+    memset(run, 0, sizeof(*run));
     run->start = _now_ms();
     run->owned = config ? NULL : config_create_default();
     run->config = config ? config : run->owned;
@@ -216,6 +270,27 @@ static bool _start_run(Run *run, AnalysisConfig *config)
     return false;
 }
 
+/* Analyze the file and add it to the report. Returns NULL when out of memory. */
+static FileReport *_add_file(Run *run, SourceFile *sf)
+{
+    if (run->pending_count == run->pending_capacity) {
+        size_t capacity = run->pending_capacity ? run->pending_capacity * 2 : 16;
+        PendingFile *grown = (PendingFile *)realloc(run->pending, capacity * sizeof(PendingFile));
+        if (!grown) return NULL;
+        run->pending = grown;
+        run->pending_capacity = capacity;
+    }
+    PendingFile pending = { 0 };
+    FileReport *fr = _analyze_file(sf, run->config, &pending);
+    if (!fr || analysis_report_add_file(run->report, fr) != 0) {
+        _pending_free(&pending);
+        file_report_free(fr);
+        return NULL;
+    }
+    if (pending.report) run->pending[run->pending_count++] = pending;
+    return fr;
+}
+
 /* Returns false when out of memory */
 static bool _add_source(Run *run, SourceFile *sf, Found *found)
 {
@@ -223,11 +298,8 @@ static bool _add_source(Run *run, SourceFile *sf, Found *found)
     bool has_id = path_file_id(sf->path, id);
     FileReport *fr = has_id ? (FileReport *)hashmap_get(run->seen, id) : NULL;
     if (!fr) {
-        fr = _analyze_file(sf, run->config);
-        if (!fr || analysis_report_add_file(run->report, fr) != 0) {
-            file_report_free(fr);
-            return false;
-        }
+        fr = _add_file(run, sf);
+        if (!fr) return false;
         if (has_id && hashmap_put(run->seen, id, fr) != 0) return false;
     }
     found->files++;
@@ -305,9 +377,7 @@ AnalysisReport *ciopt_analyze_source(const char *source, const char *filename,
     if (!source || !_start_run(&run, config)) return NULL;
 
     SourceFile *sf = source_from_string(source, filename);
-    FileReport *fr = sf ? _analyze_file(sf, run.config) : NULL;
-    bool ok = fr && analysis_report_add_file(run.report, fr) == 0;
-    if (!ok) file_report_free(fr);
+    bool ok = sf && _add_file(&run, sf);
     source_free(sf);
     return _end_run(&run, ok);
 }

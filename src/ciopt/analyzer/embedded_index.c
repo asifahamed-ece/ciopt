@@ -366,21 +366,23 @@ void file_index_free(FileIndex *index)
     hashmap_free(index->expansions, _free_tree);
 }
 
-/* The function of this file that f, &f or (type)f names, or -1. */
-static int _passed_function(const FileIndex *index, const EmbeddedFunction *from,
-                            const CioptNode *argument)
+/* The name in f, &f or (type)f, or NULL if that is a variable. */
+static const char *_passed_name(const FileIndex *index, const EmbeddedFunction *from,
+                                const CioptNode *argument)
 {
     const CioptNode *node = without_casts(argument);
     if (node && node->type == CIOPT_NODE_UNARY_OP && node->data.unary_op.op &&
         strcmp(node->data.unary_op.op, "&") == 0)
         node = without_casts(node->data.unary_op.operand);
-    if (!node || node->type != CIOPT_NODE_IDENTIFIER) return -1;
-    const char *name = node->data.identifier.name;
-    return is_local(from, name) ? -1 : find_function(index, name);
+    else if (node && node->type == CIOPT_NODE_BINARY_OP && node->data.binary_op.op &&
+             strcmp(node->data.binary_op.op, "&") == 0)
+        node = without_casts(node->data.binary_op.right);   /* (my_type)&f, not known to be a type */
+    const char *name = node && node->type == CIOPT_NODE_IDENTIFIER ? node->data.identifier.name : NULL;
+    return !name || is_local(from, name) || hashmap_contains(index->globals, name) ? NULL : name;
 }
 
-void find_passed_functions(const FileIndex *index, const FunctionTaker *takers, size_t count,
-                           void (*found)(int function, void *ctx), void *ctx)
+void find_passed_names(const FileIndex *index, const FunctionTaker *takers, size_t count,
+                       void (*found)(const char *name, void *ctx), void *ctx)
 {
     for (size_t f = 0; f < index->count; f++) {
         const EmbeddedFunction *from = &index->functions[f];
@@ -390,12 +392,31 @@ void find_passed_functions(const FileIndex *index, const FunctionTaker *takers, 
             for (size_t t = 0; site->api && t < count; t++) {
                 if (args->count <= takers[t].argument || strcmp(site->api, takers[t].name) != 0)
                     continue;
-                int function = _passed_function(index, from, args->nodes[takers[t].argument]);
-                for (; function >= 0; function = index->functions[function].next_same)
-                    found(function, ctx);
+                const char *name = _passed_name(index, from, args->nodes[takers[t].argument]);
+                if (name) found(name, ctx);
             }
         }
     }
+}
+
+typedef struct {
+    const FileIndex *index;
+    void (*found)(int function, void *ctx);
+    void *ctx;
+} OwnFunctions;
+
+static void _found_name(const char *name, void *ctx)
+{
+    const OwnFunctions *own = (const OwnFunctions *)ctx;
+    for (int i = find_function(own->index, name); i >= 0; i = own->index->functions[i].next_same)
+        own->found(i, own->ctx);
+}
+
+void find_passed_functions(const FileIndex *index, const FunctionTaker *takers, size_t count,
+                           void (*found)(int function, void *ctx), void *ctx)
+{
+    OwnFunctions own = { index, found, ctx };
+    find_passed_names(index, takers, count, _found_name, &own);
 }
 
 /* =========================================================================
