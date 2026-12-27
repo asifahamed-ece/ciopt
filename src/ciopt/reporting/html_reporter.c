@@ -84,6 +84,10 @@ const char *save_html_report(AnalysisReport *report, const char *output_path)
             complexity_class_to_string(analysis_worst_complexity(report)));
     fprintf(fp, "  <div class=\"stat\"><div class=\"stat-value\">%d</div>"
             "<div class=\"stat-label\">Issues</div></div>\n", analysis_total_issues(report));
+    int hidden = analysis_hidden_findings(report);
+    if (hidden > 0)
+        fprintf(fp, "  <div class=\"stat\"><div class=\"stat-value\">%d</div>"
+                "<div class=\"stat-label\">Hidden by baseline</div></div>\n", hidden);
     fprintf(fp, "</div></div>\n");
 
     /* File sections */
@@ -145,7 +149,7 @@ const char *save_html_report(AnalysisReport *report, const char *output_path)
             }
 
             /* Warnings from complexity */
-            if (func->complexity && func->complexity->warnings_count > 0) {
+            if (func->complexity && !func->complexity_hidden && func->complexity->warnings_count > 0) {
                 for (size_t w = 0; w < func->complexity->warnings_count; w++) {
                     fprintf(fp, "  <div class=\"issue\">⚠ ");
                     _put_escaped(fp, func->complexity->warnings[w]);

@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include "../config.h"
 #include "../analyzer/complexity_estimator.h"
 #include "../analyzer/pattern_matcher.h"
@@ -17,6 +18,20 @@ extern "C" {
  * Analysis report data model.
  *============================================================================*/
 
+/* One finding with a rule name. A function over the threshold is one too, with
+ * the rule "complexity". */
+typedef struct {
+    char *rule;
+    Severity severity;
+    int lineno;
+    int end_lineno;
+    char *description;
+    char *suggestion;
+    char *call_path;        /* or NULL */
+    uint64_t line_hash;     /* of the first line, without spaces */
+    bool hidden;            /* in the baseline, so not part of the reports */
+} Finding;
+
 typedef struct {
     char *name;
     int lineno;
@@ -27,6 +42,9 @@ typedef struct {
     DataStructureAnalysis *data_structure;
     Severity severity;
     DeadCodeAnalysis *dead_code;
+    Finding *findings;          /* everything above by name, hidden ones too */
+    size_t findings_count;
+    bool complexity_hidden;     /* over the threshold, but in the baseline */
 } FunctionReport;
 
 typedef struct {
@@ -91,6 +109,9 @@ ComplexityClass analysis_worst_complexity(AnalysisReport *ar);
 
 /* Get total issues across all files */
 int analysis_total_issues(AnalysisReport *ar);
+
+/* Get the number of findings hidden by the baseline */
+int analysis_hidden_findings(const AnalysisReport *ar);
 
 /* Get total functions across all files */
 int analysis_total_functions(AnalysisReport *ar);

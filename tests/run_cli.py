@@ -134,6 +134,186 @@ with tempfile.TemporaryDirectory() as tmp:
     os.chdir(os.path.dirname(EXE))
     check("inputs are left alone", open(linear).read() == LINEAR)
 
+    # Baseline
+    known = os.path.join(tmp, "known.txt")
+    PROJECT = ("char *gets(char *);\nvoid *realloc(void *, int);\nint f(char *b, int n)\n{\n"
+               "gets(b);\nfor (int i = 0; i < n; i++)\n  b = realloc(b, i);\nreturn n;\nn++;\n}\n"
+               + QUADRATIC + "void EXTI0_IRQHandler(void)\n{\n  xQueueSend(q, 0, 0);\n}\n")
+    project = write("project/src/a b%.c", PROJECT)
+
+    def save(*args, **kwargs):
+        got = run(*args, "--write-baseline", known, "--threshold", "O(n)", **kwargs)
+        check("baseline is written", got.returncode == 0 and b"known.txt" in got.stderr, got.stderr)
+        return open(known, "rb").read()
+
+    def left(text=None, *args, **kwargs):
+        """The exit code, the names still reported, and the number hidden"""
+        if text is not None:
+            write("project/src/a b%.c", text)
+        got = run(*(args or [project]), "--baseline", known, "--threshold", "O(n)", "-f", "json", **kwargs)
+        if got.returncode == 1:
+            return got.stderr
+        report = json.loads(got.stdout)
+        found = [item.get("name", item.get("kind")) for f in report["files"] for func in f["functions"]
+                 for item in func["anti_patterns"] + func["dead_code"]]
+        return got.returncode, found, report["hidden_by_baseline"]
+
+    def hides(name, text, want, *args, **kwargs):
+        got = left(text, *args, **kwargs)
+        check(f"baseline: {name}", got == want, f"got {got}, want {want}")
+
+    saved = save(project)
+    check("baseline is readable", saved.startswith(b"# ciopt baseline 1\n") and saved.count(b"\n") == 7 and
+          b" 1 project/src/a b%.c: f: unsafe_gets\n" in saved and
+          b": EXTI0_IRQHandler: isr_unsafe_call (EXTI0_IRQHandler -> xQueueSend)\n" in saved and
+          b": g: complexity (O(n^2))\n" in saved, saved)
+    entries = [line.split(b" ", 2)[2] for line in saved.splitlines()[2:]]
+    check("baseline is sorted", entries == sorted(entries), entries)
+
+    def fnv(*texts):
+        value = 0xcbf29ce484222325
+        for byte in b"".join(text.encode() + b"\0" for text in texts):
+            value = (value ^ byte) * 0x100000001b3 % 2**64
+        return value
+
+    # "gets(b);" without the end-of-text byte: the number must be the same on every system
+    line = fnv("gets(b);") * pow(0x100000001b3, -1, 2**64) % 2**64
+    number = b"%016x" % fnv("unsafe_gets", "project/src/a b%.c", "f", "", "%016x" % line)
+    check("fingerprint never changes", number == b"ad02895e414ff7f0" and number + b" 1 project/src/a b%.c: f: unsafe_gets" in saved, saved)
+    hides("nothing new", None, (0, [], 5))
+    hides("lines above", "\n// new\n\n" + PROJECT, (0, [], 5))
+    hides("CRLF", PROJECT.replace("\n", "\r\n"), (0, [], 5))
+    hides("other spaces", PROJECT.replace("gets(b);", "\tgets( b ) ;"), (0, [], 5))
+    hides("renamed function", PROJECT.replace("int f(", "int h("), (2, ["unsafe_gets", "realloc_in_loop", "unreachable"], 2))
+    hides("changed line", PROJECT.replace("gets(b);", "gets(b + 1);"), (2, ["unsafe_gets"], 4))
+    hides("one more", PROJECT.replace("gets(b);", "gets(b);\ngets(b);"), (2, ["unsafe_gets"], 5))
+    hides("fixed", PROJECT.replace("gets(b);", ""), (0, [], 4))
+    hides("silenced", PROJECT.replace("gets(b);", "gets(b); // ciopt-ignore: unsafe_gets"), (0, [], 4))
+    inner = "for(int j=0;j<n;j++)"
+    hides("worse complexity", PROJECT.replace(inner, inner + inner.replace("j", "k")), (2, [], 4))
+    double = PROJECT.replace("gets(b);", "gets(b);\ngets(b);gets(b);\ngets(b);")
+    write("project/src/a b%.c", double)
+    saved = save(project)
+    check("equal findings are counted", b" 2 project/src/a b%.c: f: unsafe_gets\n" in saved, saved)
+    hides("counted", None, (0, [], 8))
+    hides("one fewer", PROJECT.replace("gets(b);", "gets(b);\ngets(b);gets(b);"), (0, [], 7))
+    hides("one more than counted", double.replace("gets(b);gets", "gets(b);\ngets(b);gets"), (2, ["unsafe_gets"], 8))
+
+    # A function that got better is still known; one that is as bad again too
+    lines = QUADRATIC.replace("{int", "\n{int", 1)
+    cubic = lines.replace(inner, inner + inner.replace("j", "k"))
+    write("project/src/a b%.c", cubic)
+    save(project)
+    hides("known complexity", None, (0, [], 1))
+    known_cubic = json.loads(run(project, "--baseline", known, "--threshold", "O(n)", "-f", "json").stdout)
+    check("known complexity has no severity", known_cubic["files"][0]["functions"][0]["severity"] == "info")
+    hides("better complexity", lines, (0, [], 1))
+    hides("good complexity", LINEAR, (0, [], 0))
+
+    write("project/src/a b%.c", PROJECT)
+    here = save("a b%.c", cwd=os.path.dirname(project))
+    check("same baseline from any directory", save(tmp + "/project") == here and save("project", cwd=tmp) == here)
+    hides("other directory", None, (0, [], 5), "a b%.c", cwd=os.path.dirname(project))
+    for form, args in {"terminal": b"Hidden by baseline : 5", "html": b"Hidden by baseline"}.items():
+        page = os.path.join(tmp, "page.txt")
+        exits(0, project, "--baseline", known, "--threshold", "O(n)", "-f", form, "-o", page)
+        check(f"hidden count in {form}", args in open(page, "rb").read())
+    check("no baseline, nothing hidden", json.loads(run(project, "-f", "json").stdout)["hidden_by_baseline"] == 0)
+
+    entry = here.splitlines()[2]
+    start = b"# ciopt baseline 1\n"
+    for name, text, line in (
+            ("empty", b"", 1), ("other file", b"int x;\n", 1), ("newer", b"# ciopt baseline 2\n", 1),
+            ("no version", b"# ciopt baseline\n", 1), ("binary", start + b"\0\n", 2),
+            ("conflict", start + b"<<<<<<< HEAD\n" + entry + b"\n", 2), ("cut", start + entry[:12], 2),
+            ("no text", start + entry[:18], 2), ("no count", start + entry[:16] + b" x a", 2),
+            ("zero", start + entry[:16] + b" 0 a", 2), ("huge", start + entry[:16] + b" 9999999999 a", 2),
+            ("capitals", start + b"\n" + b"A" * 16 + b" 1 a", 3)):
+        with open(known, "wb") as f:
+            f.write(text)
+        got = exits(1, linear, "--baseline", known)
+        check(f"corrupt baseline: {name}", f"{known}:{line}: ".encode() in got.stderr and not got.stdout, got.stderr)
+    for name, text in {"CRLF and byte order mark": b"\xef\xbb\xbf" + here.replace(b"\n", b"\r\n"),
+                       "no last newline": here.rstrip(b"\n"), "entries twice": here + here[len(start):],
+                       "comments": here.replace(b"\n", b"\n\n# x\n")}.items():
+        with open(known, "wb") as f:
+            f.write(text)
+        hides(name, None, (0, [], 5))
+    got = exits(1, linear, "--baseline", os.path.join(tmp, "none.txt"))
+    check("missing baseline is named", b"none.txt" in got.stderr, got.stderr)
+    exits(1, linear, "--baseline", os.path.join(tmp, "empty"))
+    exits(1, linear, "--baseline")
+    exits(1, linear, "--write-baseline")
+
+    # Updating: findings that were hidden stay in the file
+    save(project)
+    write("project/src/a b%.c", PROJECT.replace("gets(b);", "gets(b);\ngets(b + 1);"))
+    got = run(project, "--baseline", known, "--write-baseline", known, "--threshold", "O(n)")
+    check("update shows what is new", got.returncode == 0 and got.stdout.count(b"Anti-Pattern") == 1, got.stdout)
+    hides("updated", None, (0, [], 6))
+    got = run(project, "--write-baseline", known, "-f", "json")
+    check("report stays valid JSON", json.loads(got.stdout)["hidden_by_baseline"] == 0)
+    before = open(known, "rb").read()
+    exits(1, linear, os.path.join(tmp, "missing.c"), "--write-baseline", known)
+    exits(1, linear, "--baseline", known, "-o", known)
+    exits(1, linear, "--write-baseline", known, "-o", known)
+    exits(1, linear, os.path.join(tmp, "bad only.c"), "--write-baseline", known)
+    check("baseline is left alone", open(known, "rb").read() == before)
+    exits(1, linear, "--write-baseline", linear)
+    exits(1, linear, "--write-baseline", quadratic)     # not a baseline
+    exits(1, linear, "--write-baseline", os.path.join(tmp, "no", "dir"))
+    fresh = os.path.join(tmp, "fresh.txt")
+    exits(1, linear, "--write-baseline", fresh, "-o", os.path.join(tmp, "empty", "..", "fresh.txt"))
+    check("sources are left alone", open(linear).read() == LINEAR and open(quadratic).read() == QUADRATIC and
+          not os.path.exists(fresh))
+    exits(0, linear, "--write-baseline", fresh)
+    exits(0, linear, "--baseline", fresh)
+    write("settings.conf", "")
+    exits(1, linear, "--config", os.path.join(tmp, "settings.conf"), "-o", os.path.join(tmp, "settings.conf"))
+    if os.name == "posix":
+        got = run(linear, "--write-baseline", "/dev/stdout", "-o", os.devnull)
+        check("baseline to a pipe", got.returncode == 0 and got.stdout.startswith(b"# ciopt baseline 1\n"), got)
+        odd = write("project/new\nline \u00e4.c", PROJECT)
+        save(odd)
+        hides("odd file name", None, (0, [], 5), odd)
+        os.symlink(os.path.join(tmp, "project"), os.path.join(tmp, "alias"))
+        hides("through a link", None, (0, [], 5), os.path.join(tmp, "alias", "new\nline \u00e4.c"))
+    many = 5000
+    big = write("big.c", "char *gets(char *);\nvoid f(char *b)\n{\n" + "".join(f"gets(b + {i});\n" for i in range(many)) + "}\n")
+    save(big)
+    hides("thousands of findings", None, (0, [], many), big)
+
+    # A hidden complexity warning does not count for severity or totals
+    rec = write("recursive.c", "int fib(int n){if(n<2)return n;return fib(n-1)+fib(n-2);}\n")
+    rec_base = os.path.join(tmp, "recursive.base")
+    exits(0, rec, "--threshold", "O(n)", "--write-baseline", rec_base)
+    got = exits(0, rec, "--threshold", "O(n)", "--baseline", rec_base, "-f", "json")
+    hidden_rec = json.loads(got.stdout)
+    func = hidden_rec["files"][0]["functions"][0]
+    check("hidden warning leaves no severity", func["severity"] == "info" and func["warnings"] == [], func)
+    check("hidden warning leaves no total", hidden_rec["total_issues"] == 0 and
+          hidden_rec["hidden_by_baseline"] == 1, hidden_rec)
+
+    # Old findings are hidden while all present ones go to a new baseline
+    old_base, new_base = os.path.join(tmp, "old.base"), os.path.join(tmp, "new.base")
+    exits(0, project, "--threshold", "O(n)", "--write-baseline", old_base)
+    write("project/src/a b%.c", PROJECT.replace("gets(b);", "gets(b);\ngets(b);"))
+    got = exits(0, project, "--threshold", "O(n)", "--baseline", old_base,
+                "--write-baseline", new_base, "-f", "json")
+    report = json.loads(got.stdout)
+    names = [item["name"] for f in report["files"] for fn in f["functions"]
+             for item in fn["anti_patterns"]]
+    check("both options hide old findings", names == ["unsafe_gets"] and
+          report["hidden_by_baseline"] == 5, report)
+    saved = open(new_base, "rb").read()
+    check("both options write all present findings",
+          saved.count(b"\n") == 7 and b" 2 project/src/a b%.c: f: unsafe_gets\n" in saved, saved)
+    got = exits(0, project, "--threshold", "O(n)", "--baseline", new_base, "-f", "json")
+    report = json.loads(got.stdout)
+    check("new baseline hides everything", report["hidden_by_baseline"] == 6 and
+          not report["files"][0]["functions"][0]["anti_patterns"], report)
+    write("project/src/a b%.c", PROJECT)
+
     # Code that used to crash the analyzer
     loops = "for(int i=0;i<n;i++)"
     for name, text in {

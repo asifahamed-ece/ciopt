@@ -99,9 +99,11 @@ static void _render_function(StringBuilder *sb, const FunctionReport *func)
         sb_append(sb, "],\n");
 
         sb_appendf(sb, "%s\"warnings\": [", in);
-        for (size_t w = 0; w < c->warnings_count; w++) {
-            if (w) sb_append(sb, ", ");
-            _escape_json(sb, c->warnings[w]);
+        if (!func->complexity_hidden) {
+            for (size_t w = 0; w < c->warnings_count; w++) {
+                if (w) sb_append(sb, ", ");
+                _escape_json(sb, c->warnings[w]);
+            }
         }
         sb_append(sb, "],\n");
     }
@@ -153,6 +155,7 @@ char *render_json(AnalysisReport *report)
     sb_appendf(sb, "  \"worst_complexity\": \"%s\",\n",
                complexity_class_to_string(analysis_worst_complexity(report)));
     sb_appendf(sb, "  \"total_issues\": %d,\n", analysis_total_issues(report));
+    sb_appendf(sb, "  \"hidden_by_baseline\": %d,\n", analysis_hidden_findings(report));
     sb_append(sb, "  \"files\": [\n");
 
     for (size_t f = 0; f < report->files_count; f++) {

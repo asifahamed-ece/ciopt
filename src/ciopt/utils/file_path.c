@@ -61,7 +61,8 @@ static FileInfo _file_info(const char *path)
     BY_HANDLE_FILE_INFORMATION data;
     if (GetFileInformationByHandle(file, &data)) {
         info.exists = true;
-        info.regular = GetFileType(file) == FILE_TYPE_DISK;
+        info.regular = GetFileType(file) == FILE_TYPE_DISK &&
+                       !(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
         snprintf(info.id, sizeof(info.id), "%lx:%lx:%lx", (unsigned long)data.dwVolumeSerialNumber,
                  (unsigned long)data.nFileIndexHigh, (unsigned long)data.nFileIndexLow);
     }
@@ -133,6 +134,11 @@ bool path_file_id(const char *path, char id[FILE_ID_SIZE])
     FileInfo info = _file_info(path);
     memcpy(id, info.id, FILE_ID_SIZE);
     return info.exists;
+}
+
+bool path_is_file(const char *path)
+{
+    return _file_info(path).regular;
 }
 
 char *path_parent(const char *path)

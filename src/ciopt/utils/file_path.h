@@ -20,6 +20,9 @@ extern "C" {
  * spellings of its path, and links. Returns false if there is no such file. */
 bool path_file_id(const char *path, char id[FILE_ID_SIZE]);
 
+/* Is this an ordinary file, and not a directory, device or pipe? */
+bool path_is_file(const char *path);
+
 /* Would writing to one of these change the other? Neither has to exist.
  * Devices and pipes never count as the same. */
 bool path_same_file(const char *a, const char *b);

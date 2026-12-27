@@ -7,6 +7,8 @@
 #include "analyzer/embedded_rules.h"
 #include "analyzer/suppression.h"
 #include "analyzer/data_structure_analyzer.h"
+#include "reporting/baseline.h"
+#include "reporting/findings.h"
 #include "utils/file_path.h"
 #include "utils/hashmap.h"
 #include <errno.h>
@@ -40,12 +42,25 @@ static FunctionReport *_analyze_function(CioptNode *func_node,
     return fr;
 }
 
+/* Settle what is reported for a function, now that all checks have run */
+static bool _finish_function(FunctionReport *func, const SourceFile *sf, const uint64_t *line_hashes,
+                             const Suppressions *suppressions, AnalysisConfig *config)
+{
+    suppressions_apply(suppressions, config, func->patterns, func->dead_code);
+    bool ok = line_hashes &&
+              findings_collect(func, config, line_hashes, sf->line_count) == 0 &&
+              (!config->baseline || baseline_apply(config->baseline, sf->path, func) == 0);
+    func->severity = determine_severity(func, config);
+    return ok;
+}
+
 /* functions[i] belongs to the i-th function of the file; entries may be NULL. */
 static void _finish_functions(FileReport *fr, CioptNode *ast, const SourceFile *sf,
                               FunctionReport **functions, size_t count, AnalysisConfig *config)
 {
     PatternAnalysis **patterns = (PatternAnalysis **)calloc(count + 1, sizeof(*patterns));
     Suppressions *suppressions = suppressions_read(sf->content, sf->content_len);
+    uint64_t *line_hashes = findings_hash_lines(sf->content, sf->content_len, sf->line_count);
     bool ok = patterns && suppressions;
     for (size_t i = 0; i < count; i++) ok = ok && functions[i] && functions[i]->name;
 
@@ -58,18 +73,17 @@ static void _finish_functions(FileReport *fr, CioptNode *ast, const SourceFile *
         }
         if (detect_embedded_issues(ast, config, patterns, count) != 0) ok = false;
     }
-    if (!ok) file_report_add_error(fr, "Out of memory during analysis");
-
     for (size_t i = 0; i < count; i++) {
         if (!functions[i]) continue;
-        suppressions_apply(suppressions, config, functions[i]->patterns, functions[i]->dead_code);
-        functions[i]->severity = determine_severity(functions[i], config);
+        if (!_finish_function(functions[i], sf, line_hashes, suppressions, config)) ok = false;
         if (file_report_add_function(fr, functions[i]) != 0) {
             function_report_free(functions[i]);
-            file_report_add_error(fr, "Out of memory during analysis");
+            ok = false;
         }
     }
+    if (!ok) file_report_add_error(fr, "Out of memory during analysis");
     suppressions_free(suppressions);
+    free(line_hashes);
     free(patterns);
 }
 
@@ -171,7 +185,10 @@ static bool _start_run(Run *run, AnalysisConfig *config)
     run->config = config ? config : run->owned;
     run->report = analysis_report_create();
     run->seen = hashmap_create(0);
-    if (run->config && run->report && run->seen) return true;
+    if (run->config && run->report && run->seen) {
+        baseline_rewind(run->config->baseline);
+        return true;
+    }
     _end_run(run, false);
     return false;
 }

@@ -15,6 +15,7 @@
 #include "ciopt/reporting/html_reporter.h"
 #include "ciopt/reporting/json_reporter.h"
 #include "ciopt/reporting/report.h"
+#include "ciopt/reporting/baseline.h"
 #include "ciopt/utils/file_path.h"
 
 /* Exit codes, as documented in the README. */
@@ -56,8 +57,10 @@ static void print_usage(FILE *out, const char *prog)
     fprintf(out, "                                       (default: O(n^2)). One of: O(1), O(log n),\n");
     fprintf(out, "                                       O(n), O(n log n), O(n^2), O(n^3), O(2^n)\n");
     fprintf(out, "  --config        FILE                 Read settings from this file (default:\n");
-    fprintf(out, "                                       %s in the current directory, if any)\n\n",
+    fprintf(out, "                                       %s in the current directory, if any)\n",
             DEFAULT_CONFIG_FILE);
+    fprintf(out, "  --baseline      FILE                 Hide the findings saved in this file\n");
+    fprintf(out, "  --write-baseline FILE                Save all findings to this file and exit with 0\n\n");
     fprintf(out, "Exit codes: 0 clean, 1 analysis failed, 2 critical finding or threshold exceeded\n");
 }
 
@@ -74,6 +77,8 @@ typedef struct {
     size_t paths_count;
     const char *output_path;
     const char *config_path;
+    const char *baseline_path;
+    const char *write_baseline_path;
     ReportFormat format;
     ComplexityClass threshold;
     bool has_threshold;
@@ -101,7 +106,9 @@ static bool is_option(const char *arg, const char *name, const char *short_name)
 static bool read_value(Options *opts, const char *arg, const char *value)
 {
     const char **text = is_option(arg, "--output", "-o") ? &opts->output_path :
-                        is_option(arg, "--config", NULL) ? &opts->config_path : NULL;
+                        is_option(arg, "--config", NULL) ? &opts->config_path :
+                        is_option(arg, "--baseline", NULL) ? &opts->baseline_path :
+                        is_option(arg, "--write-baseline", NULL) ? &opts->write_baseline_path : NULL;
     bool is_format = is_option(arg, "--format", "-f");
     if (!text && !is_format && !is_option(arg, "--threshold", NULL)) {
         fprintf(stderr, "Error: Unknown option '%s'\n", arg);
@@ -151,21 +158,55 @@ static bool parse_options(int argc, char *argv[], Options *opts)
     return true;
 }
 
-/* Refuse to overwrite the very files being analyzed. */
-static bool output_is_an_input(const AnalysisReport *report, const char *output_path)
+static bool is_analyzed_file(const AnalysisReport *report, const char *output_path)
 {
     for (size_t f = 0; f < report->files_count; f++)
         if (path_same_file(report->files[f]->filepath, output_path)) return true;
     return false;
 }
 
+/* Refuse to overwrite a file this run has read. Returns false after reporting. */
+static bool can_write(const AnalysisReport *report, const Options *opts, const char *output_path)
+{
+    const char *config_path = opts->config_path ? opts->config_path : DEFAULT_CONFIG_FILE;
+    const char *kind = is_analyzed_file(report, output_path) ? "analyzed" :
+                       path_same_file(config_path, output_path) ? "configuration" : NULL;
+    if (kind) fprintf(stderr, "Error: Refusing to overwrite %s file %s\n", kind, output_path);
+    return !kind;
+}
+
+/* The baseline read by this run may be the one it writes, to update it. */
+static bool outputs_are_safe(const AnalysisReport *report, const Options *opts)
+{
+    const char *output = opts->output_path, *baseline = opts->write_baseline_path;
+    if (output && !can_write(report, opts, output)) return false;
+    if (baseline && !can_write(report, opts, baseline)) return false;
+    if (output && ((baseline && path_same_file(output, baseline)) ||
+                   (opts->baseline_path && path_same_file(output, opts->baseline_path)))) {
+        fprintf(stderr, "Error: The report would overwrite the baseline %s\n", output);
+        return false;
+    }
+    if (baseline && !baseline_can_replace(baseline)) {
+        fprintf(stderr, "Error: %s exists and is not a baseline; delete it first\n", baseline);
+        return false;
+    }
+    return true;
+}
+
+static bool write_baseline(const AnalysisReport *report, const char *path)
+{
+    if (!baseline_save(report, path)) {
+        fprintf(stderr, "Error: Failed to write %s\n", path);
+        return false;
+    }
+    /* Not to stdout, which may hold the report */
+    fprintf(stderr, "Baseline saved to: %s\n", path);
+    return true;
+}
+
 static bool write_report(AnalysisReport *report, const Options *opts)
 {
     const char *output_path = opts->output_path;
-    if (output_path && output_is_an_input(report, output_path)) {
-        fprintf(stderr, "Error: Refusing to overwrite analyzed file %s\n", output_path);
-        return false;
-    }
     if (opts->format == FORMAT_TERMINAL)
         return render_terminal(report, opts->verbose, output_path);
 
@@ -210,6 +251,33 @@ static bool all_parsed(const AnalysisReport *report)
     return report->unparsed_paths_count == 0;
 }
 
+/* Analyze and write the results. Returns the exit code. */
+static int run_analysis(const Options *opts, AnalysisConfig *config)
+{
+    int status = EXIT_FAILED;
+    char error[4096] = "";
+    AnalysisReport *report = NULL;
+    if (opts->baseline_path)
+        config->baseline = baseline_load(opts->baseline_path, error, sizeof(error));
+    if (config->baseline || !opts->baseline_path)
+        report = ciopt_analyze_paths(opts->paths, opts->paths_count, config, error, sizeof(error));
+
+    if (!report)
+        fprintf(stderr, "Error: %s\n", error[0] ? error : "Out of memory");
+    else if (!outputs_are_safe(report, opts) || !write_report(report, opts) || !all_parsed(report))
+        status = EXIT_FAILED;
+    else if (opts->write_baseline_path)
+        status = write_baseline(report, opts->write_baseline_path) ? EXIT_CLEAN : EXIT_FAILED;
+    else
+        status = analysis_exceeds_threshold(report, config->complexity_warning_threshold)
+            ? EXIT_EXCEEDED : EXIT_CLEAN;
+
+    analysis_report_free(report);
+    baseline_free(config->baseline);
+    config->baseline = NULL;
+    return status;
+}
+
 static int analyze(const char *prog, int argc, char *argv[])
 {
     Options opts = { .format = FORMAT_TERMINAL };
@@ -238,17 +306,7 @@ static int analyze(const char *prog, int argc, char *argv[])
     }
     if (opts.has_threshold) config_set_threshold(config, opts.threshold);
 
-    int status = EXIT_FAILED;
-    char error[4096];
-    AnalysisReport *report = ciopt_analyze_paths(opts.paths, opts.paths_count, config,
-                                                 error, sizeof(error));
-    if (!report)
-        fprintf(stderr, "Error: %s\n", error[0] ? error : "Out of memory");
-    else if (write_report(report, &opts) && all_parsed(report))
-        status = analysis_exceeds_threshold(report, config->complexity_warning_threshold)
-            ? EXIT_EXCEEDED : EXIT_CLEAN;
-
-    analysis_report_free(report);
+    int status = run_analysis(&opts, config);
     config_free(config);
     return status;
 }

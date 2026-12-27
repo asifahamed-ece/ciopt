@@ -1,4 +1,5 @@
 #include "report.h"
+#include "findings.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,9 @@ void function_report_free(FunctionReport *fr)
     if (fr->patterns) pattern_analysis_free(fr->patterns);
     if (fr->data_structure) ds_analysis_free(fr->data_structure);
     if (fr->dead_code) dead_code_analysis_free(fr->dead_code);
+    for (size_t i = 0; i < fr->findings_count; i++)
+        finding_clear(&fr->findings[i]);
+    free(fr->findings);
     free(fr);
 }
 
@@ -141,7 +145,7 @@ Severity determine_severity(FunctionReport *func, AnalysisConfig *config)
     Severity severity = SEVERITY_INFO;
     ComplexityClass c = func->complexity->estimated_complexity;
 
-    if (c != COMPLEXITY_UNKNOWN) {
+    if (c != COMPLEXITY_UNKNOWN && !func->complexity_hidden) {
         if (complexity_class_compare(c, config->complexity_critical_threshold) >= 0)
             severity = SEVERITY_CRITICAL;
         else if (complexity_class_compare(c, config->complexity_warning_threshold) >= 0)
@@ -153,7 +157,8 @@ Severity determine_severity(FunctionReport *func, AnalysisConfig *config)
 
     if (severity < SEVERITY_WARNING &&
         ((func->patterns && func->patterns->warning_count > 0) ||
-         func->complexity->warnings_count > 0))
+         (func->complexity && !func->complexity_hidden &&
+          func->complexity->warnings_count > 0)))
         severity = SEVERITY_WARNING;
 
     return severity;
@@ -166,7 +171,7 @@ bool analysis_exceeds_threshold(const AnalysisReport *ar, ComplexityClass thresh
         for (size_t i = 0; i < ar->files[f]->functions_count; i++) {
             const FunctionReport *func = ar->files[f]->functions[i];
             if (func->severity == SEVERITY_CRITICAL) return true;
-            if (func->complexity &&
+            if (func->complexity && !func->complexity_hidden &&
                 func->complexity->estimated_complexity != COMPLEXITY_UNKNOWN &&
                 complexity_class_compare(func->complexity->estimated_complexity, threshold) > 0)
                 return true;
@@ -200,8 +205,23 @@ int analysis_total_issues(AnalysisReport *ar)
         for (size_t i = 0; i < fr->functions_count; i++) {
             FunctionReport *func = fr->functions[i];
             if (func->patterns) total += (int)func->patterns->count;
-            if (func->complexity) total += (int)func->complexity->warnings_count;
+            if (func->complexity && !func->complexity_hidden)
+                total += (int)func->complexity->warnings_count;
             if (func->dead_code) total += (int)func->dead_code->count; /* Counts per function now */
+        }
+    }
+    return total;
+}
+
+int analysis_hidden_findings(const AnalysisReport *ar)
+{
+    if (!ar) return 0;
+    int total = 0;
+    for (size_t f = 0; f < ar->files_count; f++) {
+        for (size_t i = 0; i < ar->files[f]->functions_count; i++) {
+            const FunctionReport *func = ar->files[f]->functions[i];
+            for (size_t k = 0; k < func->findings_count; k++)
+                total += func->findings[k].hidden;
         }
     }
     return total;

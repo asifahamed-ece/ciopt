@@ -78,6 +78,8 @@ typedef struct {
     char **isr_unsafe_calls;                        /* More calls forbidden in interrupts */
     size_t disabled_rules_count;
     char **disabled_rules;                          /* Rules that report nothing */
+    struct Baseline *baseline;                      /* Known findings to hide, or NULL; not
+                                                       owned. See reporting/baseline.h */
 } AnalysisConfig;
 
 /* Create default analysis configuration. Caller must free with config_free(). */
