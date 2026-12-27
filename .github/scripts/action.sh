@@ -8,6 +8,19 @@ fail() {
     exit 1
 }
 
+single_line() {
+    case "$2" in
+        *$'\n'*|*$'\r'*) fail "$1 must be a single line" ;;
+    esac
+}
+
+single_line version "$INPUT_VERSION"
+single_line threshold "$INPUT_THRESHOLD"
+single_line config "$INPUT_CONFIG"
+single_line baseline "$INPUT_BASELINE"
+single_line sarif-file "$INPUT_SARIF_FILE"
+single_line fail-on-findings "$INPUT_FAIL_ON_FINDINGS"
+
 case "$RUNNER_OS-$RUNNER_ARCH" in
     Linux-X64)   asset=ciopt-linux-x64 ;;
     Linux-ARM64) asset=ciopt-linux-arm64 ;;
