@@ -160,6 +160,15 @@ suite('Analyze command', () => {
             await vscode.commands.executeCommand('ciopt-core.analyze');
             assert.strictEqual(found(), 0);
 
+            await setAnalyzeOnSave(true);
+            const edit = new vscode.WorkspaceEdit();
+            edit.insert(headerUri, new vscode.Position(0, 0), '\n');
+            await vscode.workspace.applyEdit(edit);
+            await document.save();
+            await new Promise(resolve => setTimeout(resolve, 1000));
+            assert.strictEqual(found(), 0);
+            await setAnalyzeOnSave(false);
+
             // The same file is underlined when VS Code knows that it is C
             document = await vscode.languages.setTextDocumentLanguage(document, 'c');
             await vscode.commands.executeCommand('ciopt-core.analyze');

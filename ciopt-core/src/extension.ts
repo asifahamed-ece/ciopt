@@ -101,7 +101,11 @@ async function analyze(context: vscode.ExtensionContext, document: vscode.TextDo
             return undefined;
         }
         if (!document.isClosed) {
-            findings.set(document.uri, findingsOf(report).map(finding => toDiagnostic(finding, document)));
+            if (shouldShowFindings(document, report)) {
+                findings.set(document.uri, findingsOf(report).map(finding => toDiagnostic(finding, document)));
+            } else {
+                findings.delete(document.uri);
+            }
         }
         return report;
     } catch (error) {
@@ -165,6 +169,13 @@ function abortAll(): void {
 function isCFile(document: vscode.TextDocument): boolean {
     // VS Code treats .h files as C++ by default
     return document.languageId === 'c' || path.extname(document.fileName).toLowerCase() === '.h';
+}
+
+function shouldShowFindings(document: vscode.TextDocument, report: Report): boolean {
+    // A C++ header often cannot be parsed as C, and its parser errors are not findings
+    return !(path.extname(document.fileName).toLowerCase() === '.h'
+        && document.languageId !== 'c'
+        && report.files.some(file => file.parse_errors.length > 0));
 }
 
 /** Resolves with the JSON report. Exit code 2 means "findings", not failure. */
