@@ -137,11 +137,11 @@ CiOpt also warns about recursion with no path that ends it, and recursion that s
 |---|---|---|
 | `isr_unsafe_call` | critical | A FreeRTOS or CMSIS-RTOS2 call in an interrupt that needs its `FromISR` version or is never allowed there |
 | `isr_mutex` | critical | A mutex taken or given in an interrupt |
-| `isr_slow_call` | warning | `HAL_Delay`, `printf`, `malloc` and similar in an interrupt |
-| `blocking_in_critical` | critical | A blocking call between `taskENTER_CRITICAL` and `taskEXIT_CRITICAL` in the same block |
-| `task_returns` | critical | A function passed to `xTaskCreate` or a similar call whose end can be reached |
+| `isr_slow_call` | warning | `HAL_Delay`, `printf`, `malloc`, `ESP_LOGI` and similar in an interrupt |
+| `blocking_in_critical` | critical | A call that waits between `taskENTER_CRITICAL` and `taskEXIT_CRITICAL`, or the `portENTER_CRITICAL` pair |
+| `task_returns` | critical | A function passed to `xTaskCreate` or a similar call that can return |
 
-These checks work within one file. Calls from a handler to other functions in that file are followed. CiOpt treats these as interrupt handlers:
+Calls from a handler to other functions in the same file are followed, and the report shows the path. CiOpt treats these as interrupt handlers:
 
 - Names ending in `_IRQHandler`, and `SysTick_Handler`, `PendSV_Handler` and `SVC_Handler`
 - STM32 HAL callbacks (`HAL_*Callback`), except a few Ethernet and UART abort callbacks that can also run in a task
@@ -150,6 +150,15 @@ These checks work within one file. Calls from a handler to other functions in th
 - Names listed under `isr_handlers` in the [configuration file](#configuration-file)
 
 `IRAM_ATTR` alone does not make a function a handler, and neither does being a FreeRTOS or `esp_timer` timer callback.
+
+CiOpt reports only what the file itself shows to be a mistake, so some real mistakes are missed:
+
+- **One file at a time.** Handlers registered in another file, and mistakes inside functions of other files, are not seen. Neither are calls through function pointers.
+- **Code that asks where it runs.** Nothing is reported under a test such as `xPortInIsrContext()`, `xPortIsInsideInterrupt()` or `__get_IPSR()`, or after one that returns.
+- **Helpers with arguments.** When a condition in a helper depends on one of its parameters, the calls it decides about are not reported. After `if (!wait) return;` that is the rest of the helper.
+- **Waiting times.** Where a timeout of 0 would be fine, a call is reported only if the timeout is certainly not 0: a nonzero number, `portMAX_DELAY`, `osWaitForever`, or `pdMS_TO_TICKS()` of a nonzero number.
+- **Macros.** A macro defined in the same file is followed if it is just one call or another name. Otherwise the calls in it are not reported.
+- **Tasks.** `task_returns` is silent when the task calls something that may never return, such as a function pointer or an unknown macro.
 
 ### Unreachable code
 
@@ -324,7 +333,7 @@ int main(void)
 - Loops built from `goto` are reported as `Unknown`.
 - Loops that wait for hardware or run forever are not counted; `-v` says where this happens.
 - Big-O says how cost grows, not how long code takes.
-- C++ is not supported.
+- C++ is not supported. This includes Arduino sketches (`.ino`).
 
 ## Contributing
 
