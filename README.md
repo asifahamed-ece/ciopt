@@ -166,7 +166,11 @@ gets(line);  // ciopt-ignore: unsafe_gets -- test tool, trusted input
 buffer = realloc(buffer, size + 1);
 ```
 
-The rule name is required; separate several with commas. Any text after them is ignored, and `ciopt-ignore` must come first in the comment. `-` and `_` are the same. A silenced finding is left out of the reports and does not affect the exit code. The complexity of a function cannot be silenced; use `--threshold` for that.
+Put the comment on the line where the call starts. A comment above the code may be followed by more comment lines, but not by a blank line.
+
+`ciopt-ignore` must come first in the comment. The rule name is required; separate several with commas, all on one line. Any text after them is ignored. `-` and `_` are the same.
+
+A silenced finding is left out of the reports and does not affect the exit code. The complexity of a function cannot be silenced; use `--threshold` for that.
 
 ## CLI Reference
 

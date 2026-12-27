@@ -65,6 +65,24 @@ static void _skip_literal(Cursor *c, int quote)
     }
 }
 
+static bool _is_word_char(int ch)
+{
+    return ch == '_' || ch == '$' || ch >= 0x80 || (ch > 0 && isalnum(ch));
+}
+
+/* Skip the rest of a name or number, with the separators in 1'000. The quote
+ * in L'a' is left, since it starts a literal. */
+static void _skip_word(Cursor *c, int first)
+{
+    for (;;) {
+        Cursor ahead = *c;
+        int ch = _next(&ahead);
+        if (ch == '\'' && isdigit(first)) ch = _next(&ahead);
+        if (!_is_word_char(ch)) return;
+        *c = ahead;
+    }
+}
+
 /* Read a name with '-' turned into '_'. It ends before "--", which starts a
  * reason. A name that does not fit is read as empty. */
 static void _read_name(Cursor *c, char *out, size_t size)
@@ -88,6 +106,7 @@ typedef struct {
     Suppressions *found;
     size_t placed;      /* markers before this one know their line */
     int code_line;      /* last line with code so far */
+    int used_line;      /* last line with code or a comment so far */
     bool failed;        /* out of memory */
 } Reader;
 
@@ -112,7 +131,7 @@ static void _add_marker(Reader *r, const char *rule)
 /* Markers still waiting for code belong to this line */
 static void _found_code(Reader *r, int line)
 {
-    r->code_line = line;
+    r->code_line = r->used_line = line;
     while (r->placed < r->found->count) r->found->markers[r->placed++].line = line;
 }
 
@@ -135,6 +154,12 @@ static void _read_marker(Reader *r, Cursor c, const char *decoration)
     } while (_peek(&c) == ',' && _next(&c));
 
     if (r->code_line == line) _found_code(r, line);
+}
+
+/* Markers do not reach across a blank line */
+static void _end_line(Reader *r, int line)
+{
+    if (r->used_line < line) r->found->count = r->placed;
 }
 
 static void _read_line_comment(Reader *r, Cursor *c)
@@ -163,19 +188,22 @@ static void _read_source(Reader *r, Cursor *c)
 {
     for (int ch = _next(c); ch != -1; ch = _next(c)) {
         int line = c->line;
-        if (ch == '\n' || strchr(BLANKS, ch)) continue;
-        if (ch == '/' && _peek(c) == '/') {
+        if (ch == '\n') {
+            _end_line(r, line - 1);
+        } else if (ch == '/' && _peek(c) == '/') {
             _next(c);
             _read_line_comment(r, c);
+            r->used_line = c->line;
         } else if (ch == '/' && _peek(c) == '*') {
             _next(c);
             _read_block_comment(r, c);
-        } else {
+            r->used_line = c->line;
+        } else if (!strchr(BLANKS, ch)) {
             _found_code(r, line);
-            if (ch == '"' || ch == '\'') {
-                _skip_literal(c, ch);
-                _found_code(r, c->line);
-            }
+            if (ch == '"' || ch == '\'') _skip_literal(c, ch);
+            else if (_is_word_char(ch)) _skip_word(c, ch);
+            else continue;
+            _found_code(r, c->line);
         }
     }
 }
@@ -195,7 +223,7 @@ Suppressions *suppressions_read(const char *source, size_t length)
     Cursor cursor = { source, length, 0, 1 };
     if (length >= 3 && memcmp(source, "\xef\xbb\xbf", 3) == 0) cursor.pos = 3;
 
-    Reader reader = { s, 0, 0, false };
+    Reader reader = { s, 0, 0, 0, false };
     _read_source(&reader, &cursor);
     if (reader.failed) {
         suppressions_free(s);

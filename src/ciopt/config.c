@@ -84,11 +84,27 @@ static const char *DEFAULT_EXCLUDE_DIRS[] = {
     ".tox", ".eggs", "dist", "build", ".mypy_cache",
     ".svn", ".hg", "CMakeFiles", ".idea", ".vscode"
 };
-static const size_t DEFAULT_EXCLUDE_COUNT = 15;
 
 /* Default file extensions */
 static const char *DEFAULT_EXTENSIONS[] = { ".c", ".h" };
-static const size_t DEFAULT_EXT_COUNT = 2;
+
+static bool _append(char ***list, size_t *count, const char *text)
+{
+    char **grown = (char **)realloc(*list, (*count + 1) * sizeof(char *));
+    if (!grown) return false;
+    *list = grown;
+    grown[*count] = strdup(text);
+    if (!grown[*count]) return false;
+    (*count)++;
+    return true;
+}
+
+static bool _append_all(char ***list, size_t *count, const char *const *items, size_t items_count)
+{
+    for (size_t i = 0; i < items_count; i++)
+        if (!_append(list, count, items[i])) return false;
+    return true;
+}
 
 AnalysisConfig *config_create_default(void)
 {
@@ -108,24 +124,13 @@ AnalysisConfig *config_create_default(void)
     config->include_source = true;
     config->verbose = false;
 
-    /* Copy default extensions */
-    config->file_extensions_count = DEFAULT_EXT_COUNT;
-    config->file_extensions = (char **)calloc(DEFAULT_EXT_COUNT, sizeof(char *));
-    if (config->file_extensions) {
-        for (size_t i = 0; i < DEFAULT_EXT_COUNT; i++) {
-            config->file_extensions[i] = strdup(DEFAULT_EXTENSIONS[i]);
-        }
+    if (!_append_all(&config->file_extensions, &config->file_extensions_count, DEFAULT_EXTENSIONS,
+                     sizeof(DEFAULT_EXTENSIONS) / sizeof(DEFAULT_EXTENSIONS[0])) ||
+        !_append_all(&config->exclude_dirs, &config->exclude_dirs_count, DEFAULT_EXCLUDE_DIRS,
+                     sizeof(DEFAULT_EXCLUDE_DIRS) / sizeof(DEFAULT_EXCLUDE_DIRS[0]))) {
+        config_free(config);
+        return NULL;
     }
-
-    /* Copy default exclude dirs */
-    config->exclude_dirs_count = DEFAULT_EXCLUDE_COUNT;
-    config->exclude_dirs = (char **)calloc(DEFAULT_EXCLUDE_COUNT, sizeof(char *));
-    if (config->exclude_dirs) {
-        for (size_t i = 0; i < DEFAULT_EXCLUDE_COUNT; i++) {
-            config->exclude_dirs[i] = strdup(DEFAULT_EXCLUDE_DIRS[i]);
-        }
-    }
-
     return config;
 }
 
@@ -247,17 +252,6 @@ static bool _check_rule(Loader *l, const char *name)
 static bool _check_folder(Loader *l, const char *name)
 {
     return !strpbrk(name, "/\\") || _fail(l, "'%s' is a path; use a folder name", name);
-}
-
-static bool _append(char ***list, size_t *count, const char *text)
-{
-    char **grown = (char **)realloc(*list, (*count + 1) * sizeof(char *));
-    if (!grown) return false;
-    *list = grown;
-    grown[*count] = strdup(text);
-    if (!grown[*count]) return false;
-    (*count)++;
-    return true;
 }
 
 /* Add the names in a comma-separated value to a list */

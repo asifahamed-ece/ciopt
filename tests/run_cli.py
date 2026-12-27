@@ -129,8 +129,11 @@ with tempfile.TemporaryDirectory() as tmp:
     silences("block comment", F + "gets(b); /* ciopt-ignore: unsafe_gets */\n}\n", [])
     silences("comment before the code", F + "/* ciopt-ignore: unsafe_gets */ gets(b);\ngets(b);\n}\n", [5])
     silences("line above", F + "// ciopt-ignore: unsafe_gets\ngets(b);\ngets(b);\n}\n", [6])
-    silences("blank lines and comments between",
-             F + "// ciopt-ignore: unsafe_gets\n\n  /* a\n b */\n// c\ngets(b);\n}\n", [])
+    silences("comments between", F + "// ciopt-ignore: unsafe_gets\n  /* a\n\n b */\n// c\ngets(b);\n}\n", [])
+    silences("blank line between", F + "// ciopt-ignore: unsafe_gets\n\ngets(b);\n}\n", [6])
+    silences("line of spaces between", F + "// ciopt-ignore: unsafe_gets\n// c\n \t\n// d\ngets(b);\n}\n", [8])
+    silences("nothing below", F + "gets(b); }\n// ciopt-ignore: unsafe_gets\n", [4])
+    silences("nothing below, no newline", F + "gets(b); }\n/* ciopt-ignore: unsafe_gets */", [4])
     silences("block ends just above",
              F + "/* ciopt-ignore: unsafe_gets\n * needed\n */\ngets(b);\ngets(b);\n}\n", [8])
     silences("marker inside a longer comment", F + "/*\n * ciopt-ignore: unsafe_gets\n */\ngets(b);\n}\n", [])
@@ -152,11 +155,17 @@ with tempfile.TemporaryDirectory() as tmp:
     silences("quote characters", F + "gets(b); g('\"', '\\''); // ciopt-ignore: unsafe_gets\n}\n", [])
     silences("comment sign in a string", F + 'puts("/*"); // x\ngets(b); // ciopt-ignore: unsafe_gets\n}\n', [])
     silences("character literal", F + "gets(b); g('// ciopt-ignore: unsafe_gets');\n}\n", [4])
+    silences("digit separators", F + "g(1'000); gets(b); // ciopt-ignore: unsafe_gets\n"
+             "g(0xF'F + 1'000'000 + 1.5'0); gets(b); // ciopt-ignore: unsafe_gets\n}\n", [])
+    for prefix in ("L", "u", "U", "u8"):
+        silences(f"{prefix} literal", F + f"g({prefix}'\"', {prefix}'a'); gets(b); // ciopt-ignore: unsafe_gets\n"
+                 f"gets(b); g({prefix}'// ciopt-ignore: unsafe_gets');\n}}\n", [5])
+    silences("continued name", F + "gets(b); g\\\n// ciopt-ignore: unsafe_gets\ngets(b);\n}\n", [4])
     silences("continued string", F + 'puts("a\\\n// ciopt-ignore: unsafe_gets"); gets(b);\n}\n', [5])
     silences("continued comment", F + "// ciopt-ignore: \\\nunsafe_gets \\\nmore\ngets(b);\n}\n", [])
     silences("code swallowed by a comment", F + "// ciopt-ignore: unsafe_gets \\\ngets(b);\ngets(b);\ngets(b);\n}\n", [7])
     silences("continued line", F + "gets \\\n(b); // ciopt-ignore: unsafe_gets\n}\n", [4])
-    silences("CRLF", (F + "// ciopt-ignore: unsafe_gets\n\ngets(b);\n// ciopt-ignore: \\\nunsafe_gets\n"
+    silences("CRLF", (F + "// ciopt-ignore: unsafe_gets\ngets(b);\n\n// ciopt-ignore: \\\nunsafe_gets\n"
                       "gets(b);\ngets(b);\n}\n").replace("\n", "\r\n"), [10])
     silences("no final newline", F + "gets(b); } // ciopt-ignore: unsafe_gets", [])
     silences("byte order mark", "\ufeff// ciopt-ignore: unsafe_gets\nvoid f(char *b) { gets(b); }\n", [])
@@ -180,6 +189,8 @@ with tempfile.TemporaryDirectory() as tmp:
     exits(0, write("quiet.c", F + "gets(b); // ciopt-ignore: unsafe_gets\n}\n"))
     left = json.loads(run(write("left.c", G + both + " // ciopt-ignore: unsafe_gets\n}}\n"), "-f", "json").stdout)
     check("severity counts what is left", left["files"][0]["functions"][0]["severity"] == "warning")
+    none = json.loads(run(write("none.c", G + "b = realloc(b, i); // ciopt-ignore: realloc_in_loop\n}}\n"), "-f", "json").stdout)
+    check("silenced warning leaves no severity", none["files"][0]["functions"][0]["severity"] == "info")
     many = 20000
     text = F + "// ciopt-ignore: unsafe_gets\ngets(b);\ngets(b);\n" * many + "}\n"
     check("many markers", len(reported(text)) == many)
@@ -264,6 +275,10 @@ with tempfile.TemporaryDirectory() as tmp:
     write(".ciopt.conf", "\nbogus = 1\n")
     got = run(linear, cwd=tmp)
     check("error in .ciopt.conf", got.returncode == 1 and b".ciopt.conf:2: unknown key 'bogus'" in got.stderr, got.stderr)
+    if os.name == "posix" and os.geteuid() != 0:            # root can read everything
+        os.chmod(os.path.join(tmp, ".ciopt.conf"), 0)
+        got = run(linear, cwd=tmp)
+        check("forbidden .ciopt.conf", got.returncode == 1 and b"cannot read '.ciopt.conf'" in got.stderr, got.stderr)
     os.remove(os.path.join(tmp, ".ciopt.conf"))
     os.mkdir(os.path.join(tmp, ".ciopt.conf"))
     got = run(linear, cwd=tmp)
