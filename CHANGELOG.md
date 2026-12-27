@@ -9,6 +9,14 @@
 - Settings can be kept in `.ciopt.conf` or a file given with `--config`
 - JSON findings have `end_lineno`, and interrupt findings have `call_path`, the way from the handler to the call
 
+### Changed
+
+- **C API:** `AnalysisConfig` has new fields, so programs that use the library must be compiled again
+
+### Fixed
+
+- Running out of memory while a file is read or checked is reported instead of giving an incomplete result
+
 ## [0.2.0] - 2026-12-24
 
 ### Fixed

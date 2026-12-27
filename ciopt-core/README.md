@@ -23,6 +23,7 @@ Unsaved changes are saved before the file is analyzed.
 | **Complexity** | From `O(1)` to `O(n!)` for each function, with a confidence value. `Unknown` when it cannot be worked out |
 | **Slow patterns** | `strcat` in loops, `strlen` in loop conditions, `realloc` on every pass |
 | **Unsafe calls** | `gets()`, which can write past the end of a buffer |
+| **Interrupt and FreeRTOS mistakes** | Calls that are not allowed or too slow in an interrupt handler, waiting inside a critical section, and tasks that can return |
 | **Recursion problems** | No path that ends it, or the same work done repeatedly |
 | **Unreachable code** | Statements after `return`, `break`, `continue`, `goto`, `exit()` and endless loops |
 

@@ -154,11 +154,12 @@ Calls from a handler to other functions in the same file are followed, and the r
 CiOpt reports only what the file itself shows to be a mistake, so some real mistakes are missed:
 
 - **One file at a time.** Handlers registered in another file, and mistakes inside functions of other files, are not seen. Neither are calls through function pointers.
-- **Code that asks where it runs.** Nothing is reported under a test such as `xPortInIsrContext()`, `xPortIsInsideInterrupt()` or `__get_IPSR()`, or after one that returns.
+- **Code that asks where it runs.** Nothing is reported under a test such as `xPortInIsrContext()`, `xPortIsInsideInterrupt()` or `__get_IPSR()`, or after one that returns. This also works when the test is in a macro.
 - **Helpers with arguments.** When a condition in a helper depends on one of its parameters, the calls it decides about are not reported. After `if (!wait) return;` that is the rest of the helper.
-- **Waiting times.** Where a timeout of 0 would be fine, a call is reported only if the timeout is certainly not 0: a nonzero number, `portMAX_DELAY`, `osWaitForever`, or `pdMS_TO_TICKS()` of a nonzero number.
-- **Macros.** A macro defined in the same file is followed if it is just one call or another name. Otherwise the calls in it are not reported.
-- **Tasks.** `task_returns` is silent when the task calls something that may never return, such as a function pointer or an unknown macro.
+- **Waiting times.** Where a timeout of 0 would be fine, a call is reported only if the timeout is certainly not 0: a nonzero number, `portMAX_DELAY`, `osWaitForever`, `pdMS_TO_TICKS()` of a nonzero number, or a macro of the file that is one of these.
+- **Macros.** A macro defined in the same file is followed if it is just one call or another name. Otherwise the calls in it are not reported. The same goes for a macro that the file defines more than once with different contents, as in `#if` and `#else`.
+- **Conditional code.** Inside a function, both sides of `#if` are checked, except `#if 0` and `#if NAME` where the file defines `NAME` as 0. Code that is compiled only in some builds can therefore be reported.
+- **Tasks.** `task_returns` is silent when the task calls something that may never return, such as a function pointer or an unknown macro. It is also silent when a task without a loop ends by calling a function of another file, unless that is a well-known one such as `printf` or `xQueueSend`.
 
 ### Unreachable code
 
