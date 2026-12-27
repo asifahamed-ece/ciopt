@@ -8,19 +8,11 @@ Big-O is rarely what breaks C code. The goal is to make CiOpt a **zero-setup che
 
 ## Next: interrupt and RTOS checks
 
-### 1. Unsafe calls inside interrupts
+Version 0.3 adds `isr_unsafe_call`, `isr_mutex`, `isr_slow_call`, `blocking_in_critical` and `task_returns`, which look at one file at a time. Still open:
 
-Report calls that block, allocate or are not allowed in an interrupt handler, even when a helper function hides them:
+### 1. Follow calls across files
 
-```
-HAL_UART_RxCpltCallback -> log_byte -> HAL_Delay
-```
-
-- Find handlers by name: `*_IRQHandler`, `HAL_*Callback`, ESP-IDF handlers registered with `gpio_isr_handler_add` or `esp_intr_alloc`
-- Flag `HAL_Delay`, `printf`, `malloc`, `free`, and FreeRTOS calls that need their `FromISR` version
-- Show the full call path
-
-CiOpt already follows calls within one file. Following them across files is needed for real projects.
+A handler often reaches a forbidden call through a function in another file. These rules, and the complexity results, need to follow it there.
 
 ### 2. Missing `volatile`
 
@@ -37,10 +29,8 @@ List each loop in a handler and whether its number of passes is fixed or grows w
 ## Making results easy to use
 
 - **SARIF output**, so findings appear in GitHub code scanning
-- **Silencing one finding** with a comment, for example `// ciopt-ignore: isr-blocking-call`
 - **Baseline file**, so an existing project only sees new findings
 - **Problems in the VS Code editor**: underline the line itself, not only a separate report
-- **Configuration file** for thresholds, excluded folders and extra handler names
 
 ## Analysis gaps
 
