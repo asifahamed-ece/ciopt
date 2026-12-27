@@ -150,7 +150,7 @@ The three `isr_` rules follow calls from a handler to other functions, also in o
 Call path: EXTI0_IRQHandler (stm32_it.c) -> log_event (log.c) -> printf
 ```
 
-So analyze the whole project at once, for example `ciopt analyze Core Drivers`. CiOpt treats these as interrupt handlers:
+`task_returns` also checks tasks that another file starts, and `missing_volatile` also finds a loop in one file that waits for an interrupt in another. So analyze the whole project at once, for example `ciopt analyze Core Drivers`. CiOpt treats these as interrupt handlers:
 
 - Names ending in `_IRQHandler`, and `SysTick_Handler`, `PendSV_Handler` and `SVC_Handler`
 - STM32 HAL callbacks (`HAL_*Callback`), except a few Ethernet and UART abort callbacks that can also run in a task
@@ -162,13 +162,13 @@ So analyze the whole project at once, for example `ciopt analyze Core Drivers`. 
 
 CiOpt reports only what the code itself shows to be a mistake, so some real mistakes are missed:
 
-- **Other files.** A call to another file is followed only if exactly one file of the run defines that function and no file has a macro of that name. If you analyze several projects or boards at once, many names exist more than once, so analyze them one at a time. `blocking_in_critical`, `task_returns`, `missing_volatile` and the complexity look at one file only, and VS Code analyzes only the open file. Calls through function pointers are not followed.
+- **Other files.** A call to another file is followed only if exactly one file of the run defines that function and no file has a macro of that name. If you analyze several projects or boards at once, many names exist more than once, so analyze them one at a time. `blocking_in_critical` and the complexity look at one file only, and VS Code analyzes only the open file. Calls through function pointers are not followed.
 - **Code that asks where it runs.** Nothing is reported under a test such as `xPortInIsrContext()`, `xPortIsInsideInterrupt()` or `__get_IPSR()`, or after one that returns. This also works when the test is in a macro.
 - **Helpers with arguments.** When a condition in a helper depends on one of its parameters, the calls it decides about are not reported. After `if (!wait) return;` that is the rest of the helper.
 - **Waiting times.** Where a timeout of 0 would be fine, a call is reported only if the timeout is certainly not 0: a nonzero number, `portMAX_DELAY`, `osWaitForever`, `pdMS_TO_TICKS()` of a nonzero number, or a macro of the file that is one of these.
 - **Macros.** A macro defined in the same file is followed if it is just one call or another name. Otherwise the calls in it are not reported. The same goes for a macro that the file defines more than once with different contents, as in `#if` and `#else`.
 - **Conditional code.** Inside a function, both sides of `#if` are checked, except `#if 0` and `#if NAME` where the file defines `NAME` as 0. Code that is compiled only in some builds can therefore be reported.
-- **Tasks.** `task_returns` is silent when the task calls something that may never return, such as a function pointer or an unknown macro. It is also silent when a task without a loop ends by calling a function of another file, unless that is a well-known one such as `printf` or `xQueueSend`.
+- **Tasks.** `task_returns` is silent when the task calls something that may never return, such as a function pointer or an unknown macro. It is also silent when a task without a loop ends by calling a function of another file, even one of the same run, unless that is a well-known one such as `printf` or `xQueueSend`.
 - **Missing `volatile`.** Only variables at file scope of a plain number type are checked, such as `bool`, `uint8_t`, `unsigned long` or `BaseType_t`. The interrupt must write the variable directly or in a function that only interrupts in the file call, and the file must not take its address. Nothing is reported if the loop contains a call, a macro call or inline assembly, for example `__WFI()`, or tests the variable with `if`.
 
 ### Unreachable code

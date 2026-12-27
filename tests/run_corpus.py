@@ -7,7 +7,7 @@ tests/corpus/*.c            // EXPECT <function> <class> | why
                             // PARSES (no syntax errors may be reported)
 tests/corpus/detectors/*.c  // EXPECT_PATTERN <name|none>
                             // EXPECT_DEAD <number of unreachable statements>
-tests/corpus/projects/*/    the same marks, always with the path; one run for each folder
+tests/corpus/projects/*/    the same marks, with the path where there is one; one run for each folder
 tests/corpus/embedded/*.c   // RULE <name>[: <call path>], on the line of the finding
                             Any finding without such a mark fails.
                             // SUGGESTS <text> after it must be in the suggestion
@@ -99,7 +99,7 @@ def main():
         files = sorted(glob.glob(folder + "*.[ch]"))
         marks = [f"{os.path.basename(path)}:{n}:{rule}:{call_path}" for path in files
                  for n, line in enumerate(open(path, encoding="utf-8"), 1)
-                 for rule, call_path in re.findall(r"// RULE (\w+): (.+?)\s*$", line)]
+                 for rule, call_path in re.findall(r"// RULE (\w+)(?:: (.+?))?\s*$", line)]
         for order, paths in (("", files), (":reversed", files[::-1])):
             run = subprocess.run([exe, "analyze", *paths, "--format", "json"],
                                  capture_output=True, text=True, timeout=20)

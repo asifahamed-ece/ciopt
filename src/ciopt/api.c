@@ -228,7 +228,7 @@ static void _finish_files(Run *run)
     FileCalls **calls = (FileCalls **)calloc(run->pending_count + 1, sizeof(FileCalls *));
     for (size_t i = 0; calls && i < run->pending_count; i++)
         if (run->pending[i].calls) calls[count++] = run->pending[i].calls;
-    bool ok = calls && report_interrupt_calls(calls, count) == 0;
+    bool ok = calls && report_linked_findings(calls, count) == 0;
     free(calls);
     for (size_t i = 0; i < run->pending_count; i++) {
         if (!ok) file_report_add_error(run->pending[i].report, "Out of memory during analysis");

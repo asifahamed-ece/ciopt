@@ -129,11 +129,13 @@ void report_finding(FileIndex *index, size_t function, const char *rule, Pattern
                     int lineno, int end_lineno, const char *description,
                     const char *suggestion, const char *call_path);
 
-/* The rules. Memory problems are recorded in index->failed. */
+/* The rules. What other files decide goes to calls. The summary of the interrupt
+ * calls comes first: it describes the functions. Memory problems are recorded in
+ * index->failed. */
 void summarize_interrupt_calls(FileIndex *index, FileCalls *calls);
 void check_critical_sections(FileIndex *index);
-void check_task_returns(FileIndex *index);
-void check_missing_volatile(FileIndex *index);
+void summarize_tasks(FileIndex *index, FileCalls *calls);
+void check_missing_volatile(FileIndex *index, FileCalls *calls);
 
 #ifdef __cplusplus
 }

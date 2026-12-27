@@ -11,6 +11,7 @@
 typedef struct {
     FileIndex *index;
     const EmbeddedFunction *function;
+    const CallStep *stopped;    /* a call that is taken as one that never returns, or NULL */
     const bool *returns;        /* per function: its end can be reached */
     const bool *finishes;       /* the same, but a last call to an outside function may
                                  * never return; NULL while returns is worked out */
@@ -41,6 +42,15 @@ static bool _is_noreturn(const char *name, bool is_call)
     return is_call && name_in(name, names, COUNT_OF(names));
 }
 
+static bool _is_call_to(const Flow *flow, const CallSite *site, const CallStep *step)
+{
+    if (!step) return false;
+    if (step->name) return site->api && strcmp(site->api, step->name) == 0;
+    for (int i = site->target; i >= 0; i = flow->index->functions[i].next_same)
+        if (i == step->target) return true;
+    return false;
+}
+
 static bool _calls_noreturn(CioptNode *node, void *ctx)
 {
     /* vTaskSuspend(NULL) stops this task; assert(0) stops everything */
@@ -52,6 +62,7 @@ static bool _calls_noreturn(CioptNode *node, void *ctx)
         Value value = evaluate(flow->function, site.call->data.call.args.nodes[0]);
         return value.kind == VALUE_KNOWN && value.number == 0;
     }
+    if (_is_call_to(flow, &site, flow->stopped)) return true;
     if (site.api) return _is_noreturn(site.api, true) || hashmap_contains(flow->index->noreturns, site.api);
     if (site.target < 0) return site.is_macro && macro_has_word(flow->index, site.name, _is_noreturn);
     for (int i = site.target; i >= 0; i = flow->index->functions[i].next_same)
@@ -255,7 +266,8 @@ static bool _is_loop(CioptNode *node, void *ctx)
 }
 
 /* The line where the function returns, or 0 if that is not proven. */
-static int _return_line(FileIndex *index, size_t i, const bool *returns, const bool *finishes)
+static int _return_line(FileIndex *index, size_t i, const bool *returns, const bool *finishes,
+                        const CallStep *stopped)
 {
     const EmbeddedFunction *function = &index->functions[i];
     CioptNode *body = function->node->data.func_def.body;
@@ -265,6 +277,7 @@ static int _return_line(FileIndex *index, size_t i, const bool *returns, const b
     Flow flow = { 0 };
     flow.index = index;
     flow.function = function;
+    flow.stopped = stopped;
     flow.returns = returns;
     flow.finishes = finishes;
     flow.has_loop = ciopt_any_node(body, _is_loop, NULL);
@@ -290,7 +303,7 @@ static void _find_returning(FileIndex *index, bool *returns, bool *finishes)
     for (int pass = 0; changed && pass < MAX_PASSES && !index->failed; pass++) {
         changed = false;
         for (size_t i = 0; i < index->count; i++) {
-            if (result[i] || !_return_line(index, i, returns, finishes)) continue;
+            if (result[i] || !_return_line(index, i, returns, finishes, NULL)) continue;
             result[i] = changed = true;
         }
     }
@@ -300,37 +313,92 @@ static void _find_returning(FileIndex *index, bool *returns, bool *finishes)
  * Task functions
  * ========================================================================= */
 
-static void _mark_task(int function, void *ctx)
+static const FunctionTaker _creators[] = {
+    { "xTaskCreate", 0 }, { "xTaskCreateStatic", 0 }, { "xTaskCreatePinnedToCore", 0 },
+    { "xTaskCreateStaticPinnedToCore", 0 },
+};
+
+typedef struct {
+    FileIndex *index;
+    FileCalls *calls;
+    bool *returns;
+    bool *finishes;
+    bool *is_wanted;            /* a task may depend on it */
+    bool *is_done;
+} Scan;
+
+static void _note_task(const char *name, void *ctx)
 {
-    ((bool *)ctx)[function] = true;
+    Scan *s = (Scan *)ctx;
+    int function = find_function(s->index, name);
+    if (function < 0 && call_names_add(&s->calls->tasks, &s->calls->task_count, name) < 0)
+        s->index->failed = true;
+    for (; function >= 0; function = s->index->functions[function].next_same)
+        s->calls->functions[function].is_task = true;
 }
 
-void check_task_returns(FileIndex *index)
+/* A task takes one parameter. Another file may start any function that does. */
+static bool _may_be_task(const Scan *s, size_t i)
 {
-    static const FunctionTaker creators[] = {
-        { "xTaskCreate", 0 }, { "xTaskCreateStatic", 0 }, { "xTaskCreatePinnedToCore", 0 },
-        { "xTaskCreateStaticPinnedToCore", 0 },
-    };
-    bool *is_task = (bool *)calloc(index->count, sizeof(bool));
-    bool *returns = (bool *)calloc(index->count, sizeof(bool));
-    bool *finishes = (bool *)calloc(index->count, sizeof(bool));
-    if (is_task && returns && finishes) {
-        find_passed_functions(index, creators, COUNT_OF(creators), _mark_task, is_task);
-        if (memchr(is_task, true, index->count * sizeof(bool))) {
-            _find_returning(index, returns, NULL);
-            _find_returning(index, returns, finishes);
+    const CioptNode *params = s->index->functions[i].node->data.func_def.params;
+    return s->calls->functions[i].is_task ||
+           (s->calls->functions[i].is_visible && params && params->data.block.stmts.count == 1);
+}
+
+/* The calls that keep the function from returning if they do not come back.
+ * Whether they do may only be known when all files have been read. */
+static void _note_must_return(Scan *s, size_t i)
+{
+    FunctionCalls *to = &s->calls->functions[i];
+    const bool *finishes = to->return_line ? s->finishes : NULL;
+    for (size_t c = 0; c < to->callees.count && !s->index->failed; c++) {
+        const CallStep *step = &to->callees.items[c];
+        if (step->name && _comes_back(step->name)) continue;
+        if (_return_line(s->index, i, s->returns, finishes, step)) continue;
+        if (!call_list_add(&to->must_return, *step)) s->index->failed = true;
+        for (int t = step->target; t >= 0; t = s->index->functions[t].next_same) s->is_wanted[t] = true;
+    }
+}
+
+static void _describe_tasks(Scan *s)
+{
+    size_t count = s->index->count;
+    bool changed = true;
+    _find_returning(s->index, s->returns, NULL);
+    _find_returning(s->index, s->returns, s->finishes);
+    for (size_t i = 0; i < count; i++) {
+        FunctionCalls *to = &s->calls->functions[i];
+        bool may_be_task = _may_be_task(s, i);
+        s->is_wanted[i] = may_be_task || to->is_visible;
+        to->comes_back = s->returns[i];
+        if (may_be_task && s->finishes[i])
+            to->return_line = _return_line(s->index, i, s->returns, s->finishes, NULL);
+    }
+    while (changed && !s->index->failed) {
+        changed = false;
+        for (size_t i = 0; i < count; i++) {
+            if (!s->is_wanted[i] || s->is_done[i]) continue;
+            s->is_done[i] = changed = true;
+            if (s->returns[i]) _note_must_return(s, i);
         }
-        for (size_t i = 0; i < index->count; i++) {
-            int line = is_task[i] ? _return_line(index, i, returns, finishes) : 0;
-            if (line)
-                report_finding(index, i, "task_returns", PATTERN_CRITICAL, line, line,
-                               "This task function can return, which a FreeRTOS task must never do",
-                               "Loop forever, or call vTaskDelete(NULL) before the function ends.", NULL);
-        }
+    }
+}
+
+void summarize_tasks(FileIndex *index, FileCalls *calls)
+{
+    Scan s = { .index = index, .calls = calls };
+    s.returns = (bool *)calloc(index->count + 1, sizeof(bool));
+    s.finishes = (bool *)calloc(index->count + 1, sizeof(bool));
+    s.is_wanted = (bool *)calloc(index->count + 1, sizeof(bool));
+    s.is_done = (bool *)calloc(index->count + 1, sizeof(bool));
+    if (s.returns && s.finishes && s.is_wanted && s.is_done) {
+        find_passed_names(index, _creators, COUNT_OF(_creators), _note_task, &s);
+        _describe_tasks(&s);
     } else {
         index->failed = true;
     }
-    free(is_task);
-    free(returns);
-    free(finishes);
+    free(s.returns);
+    free(s.finishes);
+    free(s.is_wanted);
+    free(s.is_done);
 }

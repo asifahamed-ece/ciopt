@@ -10,7 +10,7 @@ Big-O is rarely what breaks C code. The goal is to make CiOpt a **zero-setup che
 
 The interrupt checks, baselines, SARIF, editor underlines, the GitHub Action and the pre-commit hook are written but not released. Planned as version 0.4.0:
 
-1. Get the build and the tests to pass on Windows and macOS. So far this work was only tested on Linux.
+1. Done: the build and the tests pass on Windows, macOS and Linux.
 2. Try the new rules on 20 to 30 public firmware projects and read the findings (see [Before adding a rule](#before-adding-a-rule)). `missing_volatile` has only found planted mistakes so far.
 3. Set the version to 0.4.0 in the engine and raise the version of the extension.
 4. Push the tag `v0.4.0` and publish the draft release. The README examples for the Action and pre-commit use that tag and do not work before.
@@ -18,12 +18,11 @@ The interrupt checks, baselines, SARIF, editor underlines, the GitHub Action and
 
 ## Next: interrupt and RTOS checks
 
-The `isr_` rules follow calls between files (see [the design notes](docs/design/0.5-calls-across-files.md)). `blocking_in_critical`, `task_returns` and `missing_volatile` look at one file at a time. Still open:
+The `isr_` rules, `task_returns` and `missing_volatile` look at all files of a run together (see [the design notes](docs/design/0.5-calls-across-files.md)). `blocking_in_critical` looks at one file at a time. Still open:
 
 ### 1. The other rules across files
 
-- `task_returns`: tasks are often created in another file
-- `missing_volatile`: a flag that a handler in another file sets
+- `blocking_in_critical`: a call that blocks in another file
 - `isr_mutex`: a mutex that another file creates
 - Complexity: a function in another file counts as `O(1)`
 - VS Code analyzes only the open file, so it does not see calls into other files

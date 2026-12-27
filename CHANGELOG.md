@@ -6,6 +6,7 @@
 
 - Checks for interrupt handlers and FreeRTOS tasks in C: `isr_unsafe_call`, `isr_mutex`, `isr_slow_call`, `blocking_in_critical` and `task_returns`. They stay silent when the code does not prove a mistake, for example when what a helper does depends on its arguments
 - The three `isr_` rules follow calls into other files of the same run, and see handlers that another file registers. The path names the files
+- `task_returns` checks tasks that another file starts, and knows when a function of another file never returns. `missing_volatile` finds loops that wait for an interrupt in another file
 - `missing_volatile` warns about a loop that waits for a variable written in an interrupt when the variable is not `volatile`
 - `// ciopt-ignore: rule_name` silences a finding
 - Settings can be kept in `.ciopt.conf` or a file given with `--config`

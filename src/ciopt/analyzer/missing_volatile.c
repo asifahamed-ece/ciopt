@@ -10,12 +10,15 @@
 /* A variable at file scope */
 typedef struct {
     const char *name;
+    bool is_static;
+    bool is_defined;            /* not only extern */
     bool is_suspect;            /* a compiler may keep its value in a register */
     int writer;                 /* a function that writes it in an interrupt, or -1 */
 } Variable;
 
 typedef struct {
     FileIndex *index;
+    FileCalls *calls;           /* what other files need to know */
     const Reach *reach;
     HashMap *by_name;           /* name -> position in variables, plus 1 */
     Variable *variables;
@@ -48,8 +51,13 @@ static void _add_variable(Scan *s, const CioptNode *node)
     /* Not only static ones: without a call in the loop, the compiler need not
      * think of what other files do to the variable. */
     bool is_suspect = node->data.var_decl.is_plain_number && !node->data.var_decl.is_volatile;
+    bool is_static = node->data.var_decl.is_static;
+    bool is_defined = !node->data.var_decl.is_extern || node->data.var_decl.init;
     if (found > 0) {            /* the other half of an #if may say volatile */
-        if (!is_suspect) s->variables[found - 1].is_suspect = false;
+        Variable *known = &s->variables[found - 1];
+        if (!is_suspect) known->is_suspect = false;
+        known->is_static = known->is_static || is_static;
+        known->is_defined = known->is_defined || is_defined;
         return;
     }
     if (s->count == s->capacity) {
@@ -59,7 +67,7 @@ static void _add_variable(Scan *s, const CioptNode *node)
         s->variables = grown;
         s->capacity = capacity;
     }
-    s->variables[s->count++] = (Variable){ name, is_suspect, -1 };
+    s->variables[s->count++] = (Variable){ name, is_static, is_defined, is_suspect, -1 };
     if (hashmap_put(s->by_name, name, (void *)(uintptr_t)s->count) != 0) s->index->failed = true;
 }
 
@@ -70,14 +78,27 @@ static void _collect_variables(CioptNode *node, void *ctx)
         _add_variable((Scan *)ctx, node);
 }
 
+static void _put(Scan *s, HashMap *names, const char *name)
+{
+    if (!hashmap_contains(names, name) && hashmap_put(names, name, s) != 0) s->index->failed = true;
+}
+
+/* Something is done with the variable that is not followed. Another file may
+ * define it. */
+static void _obscure(Scan *s, const char *name)
+{
+    size_t found = (size_t)(uintptr_t)hashmap_get(s->by_name, name);
+    if (found > 0) s->variables[found - 1].is_suspect = false;
+    if (found == 0 || !s->variables[found - 1].is_static) _put(s, s->calls->obscured, name);
+}
+
 /* What a macro does with a variable is not followed. */
 static void _exclude_macro_words(Scan *s)
 {
     const CioptNode *program = s->index->program;
     for (size_t i = 0; i < program->data.program.macros_count; i++) {
         const CioptMacro *macro = &program->data.program.macros[i];
-        size_t named = (size_t)(uintptr_t)hashmap_get(s->by_name, macro->name);
-        if (named > 0) s->variables[named - 1].is_suspect = false;
+        _obscure(s, macro->name);
         SourceText text = { macro->body, strlen(macro->body) };
         for (Token t = source_token_at(&text, 0); t.kind != TOKEN_END; t = source_token_at(&text, t.end)) {
             char word[128];
@@ -85,8 +106,7 @@ static void _exclude_macro_words(Scan *s)
             if (t.kind != TOKEN_WORD || length >= sizeof(word)) continue;
             memcpy(word, macro->body + t.start, length);
             word[length] = '\0';
-            size_t found = (size_t)(uintptr_t)hashmap_get(s->by_name, word);
-            if (found > 0) s->variables[found - 1].is_suspect = false;
+            _obscure(s, word);
         }
     }
 }
@@ -107,16 +127,23 @@ static const char *_written_name(const CioptNode *node)
 static void _note_use(CioptNode *node, void *ctx)
 {
     Scan *s = (Scan *)ctx;
+    const EmbeddedFunction *function = &s->index->functions[s->function];
+    FunctionCalls *calls = &s->calls->functions[s->function];
     if (node->type == CIOPT_NODE_UNARY_OP && _is_op(node->data.unary_op.op, "&")) {
         const CioptNode *object = without_casts(node->data.unary_op.operand);
-        Variable *taken = object && object->type == CIOPT_NODE_IDENTIFIER
-            ? _variable(s, object->data.identifier.name) : NULL;
-        if (taken) taken->is_suspect = false;
+        if (object && object->type == CIOPT_NODE_IDENTIFIER && object->data.identifier.name &&
+            !is_local(function, object->data.identifier.name)) _obscure(s, object->data.identifier.name);
     }
-    Variable *written = _variable(s, _written_name(node));
+    if (node->type == CIOPT_NODE_IDENTIFIER && node->data.identifier.name &&
+        !is_local(function, node->data.identifier.name) && !_variable(s, node->data.identifier.name))
+        _put(s, s->calls->values, node->data.identifier.name);
+    const char *name = _written_name(node);
+    if (name && !is_local(function, name) &&
+        call_names_add(&calls->writes, &calls->write_count, name) < 0) s->index->failed = true;
+    Variable *written = _variable(s, name);
     const Reach *reach = &s->reach[s->function];
     if (written && written->writer < 0 && reach->is_certain && reach->is_exclusive &&
-        !s->index->functions[s->function].has_twin) written->writer = (int)s->function;
+        !function->has_twin) written->writer = (int)s->function;
     ciopt_node_visit_children(node, _note_use, s);
 }
 
@@ -124,9 +151,9 @@ static void _note_use(CioptNode *node, void *ctx)
 static void _note_address(CioptNode *node, void *ctx)
 {
     Scan *s = (Scan *)ctx;
-    if (node->type == CIOPT_NODE_IDENTIFIER) {
-        size_t found = (size_t)(uintptr_t)hashmap_get(s->by_name, node->data.identifier.name);
-        if (found > 0) s->variables[found - 1].is_suspect = false;
+    if (node->type == CIOPT_NODE_IDENTIFIER && node->data.identifier.name) {
+        _obscure(s, node->data.identifier.name);
+        _put(s, s->calls->values, node->data.identifier.name);
     }
     if (node->type != CIOPT_NODE_FUNCTION_DEF) ciopt_node_visit_children(node, _note_address, s);
 }
@@ -138,6 +165,8 @@ static void _note_address(CioptNode *node, void *ctx)
 typedef struct {
     const Scan *scan;
     const CioptNode *loop;
+    const Variable *flag;
+    WaitingLoop waiting;
 } LoopSearch;
 
 static bool _is_empty(const CioptNode *node)
@@ -197,33 +226,52 @@ static bool _uses_changed(CioptNode *node, void *ctx)
            _is_written_in(((const LoopSearch *)ctx)->loop, node->data.identifier.name);
 }
 
-/* A suspect that is compared itself, not one that selects what is compared. */
-static Variable *_compared_flag(const Scan *s, const CioptNode *node)
+typedef void (*FlagVisitor)(LoopSearch *search, const char *name);
+
+/* Visit what is compared itself, not what selects what is compared. */
+static void _visit_compared(LoopSearch *search, const CioptNode *node, FlagVisitor visit)
 {
     node = without_casts(node);
-    if (!node) return NULL;
-    if (node->type == CIOPT_NODE_IDENTIFIER) {
-        Variable *variable = _variable(s, node->data.identifier.name);
-        return variable && variable->is_suspect && variable->writer >= 0 ? variable : NULL;
+    if (!node) return;
+    if (node->type == CIOPT_NODE_IDENTIFIER && node->data.identifier.name) {
+        visit(search, node->data.identifier.name);
+    } else if (node->type == CIOPT_NODE_UNARY_OP && !_is_op(node->data.unary_op.op, "*")) {
+        _visit_compared(search, node->data.unary_op.operand, visit);
+    } else if (node->type == CIOPT_NODE_BINARY_OP) {
+        _visit_compared(search, node->data.binary_op.left, visit);
+        _visit_compared(search, node->data.binary_op.right, visit);
     }
-    if (node->type == CIOPT_NODE_UNARY_OP && !_is_op(node->data.unary_op.op, "*"))
-        return _compared_flag(s, node->data.unary_op.operand);
-    if (node->type != CIOPT_NODE_BINARY_OP) return NULL;
-    Variable *left = _compared_flag(s, node->data.binary_op.left);
-    return left ? left : _compared_flag(s, node->data.binary_op.right);
 }
 
-/* A part of the condition that only an interrupt can change. */
-static Variable *_awaited(LoopSearch *search, CioptNode *condition)
+/* Visit the parts of the condition that the loop itself does not change. */
+static void _visit_awaited(LoopSearch *search, CioptNode *condition, FlagVisitor visit)
 {
-    if (!condition) return NULL;
+    if (!condition) return;
     if (condition->type == CIOPT_NODE_BINARY_OP &&
         (_is_op(condition->data.binary_op.op, "&&") || _is_op(condition->data.binary_op.op, "||"))) {
-        Variable *left = _awaited(search, condition->data.binary_op.left);
-        return left ? left : _awaited(search, condition->data.binary_op.right);
+        _visit_awaited(search, condition->data.binary_op.left, visit);
+        _visit_awaited(search, condition->data.binary_op.right, visit);
+    } else if (!ciopt_any_node(condition, _uses_changed, search)) {
+        _visit_compared(search, condition, visit);
     }
-    Variable *flag = _compared_flag(search->scan, condition);
-    return flag && !ciopt_any_node(condition, _uses_changed, search) ? flag : NULL;
+}
+
+/* The first one that an interrupt in this file writes */
+static void _find_flag(LoopSearch *search, const char *name)
+{
+    const Variable *variable = _variable(search->scan, name);
+    if (!search->flag && variable && variable->is_suspect && variable->writer >= 0)
+        search->flag = variable;
+}
+
+/* Those that something in another file may write */
+static void _note_flag(LoopSearch *search, const char *name)
+{
+    const Scan *s = search->scan;
+    const Variable *variable = _variable(s, name);
+    if (is_local(&s->index->functions[s->function], name) || (variable && !variable->is_suspect)) return;
+    if (call_names_add(&search->waiting.flags, &search->waiting.flag_count, name) < 0)
+        s->index->failed = true;
 }
 
 /* for (i = 0; ready && i < n; i++) work(); ends without the interrupt, and may
@@ -259,9 +307,18 @@ static void _check_loops(CioptNode *node, void *ctx)
     ciopt_node_visit_children(node, _check_loops, s);
     if (!ciopt_node_is_loop(node->type)) return;
     LoopSearch search = { .scan = s, .loop = node };
-    const Variable *flag = _awaited(&search, ciopt_loop_condition(node));
-    if (flag && _only_waits(&search) && !_any_in_loop(node, _may_reread, &search) &&
-        !ciopt_always_leaves_loop(ciopt_loop_body(node))) _report(s, node, flag);
+    if (!_only_waits(&search) || _any_in_loop(node, _may_reread, &search) ||
+        ciopt_always_leaves_loop(ciopt_loop_body(node))) return;
+    _visit_awaited(&search, ciopt_loop_condition(node), _find_flag);
+    if (search.flag) {
+        _report(s, node, search.flag);
+        return;
+    }
+    search.waiting = (WaitingLoop){ .function = (int)s->function, .lineno = node->lineno,
+                                    .end_lineno = node->end_lineno };
+    _visit_awaited(&search, ciopt_loop_condition(node), _note_flag);
+    if (search.waiting.flag_count > 0 && !file_calls_add_loop(s->calls, search.waiting))
+        s->index->failed = true;
 }
 
 static void _scan_functions(Scan *s, CioptVisitor visit)
@@ -280,20 +337,28 @@ static void _check_reader(CioptNode *body, void *ctx)
         !function->node->data.func_def.has_syntax_error) _check_loops(body, ctx);
 }
 
-void check_missing_volatile(FileIndex *index)
+static void _describe_variables(Scan *s)
+{
+    for (size_t i = 0; i < s->count && !s->index->failed; i++) {
+        const Variable *v = &s->variables[i];
+        SharedVariable shared = { (char *)v->name, v->is_static, v->is_defined, v->is_suspect };
+        if (!file_calls_add_variable(s->calls, shared)) s->index->failed = true;
+    }
+}
+
+void check_missing_volatile(FileIndex *index, FileCalls *calls)
 {
     Reach *reach = find_reach(index);
-    Scan s = { .index = index, .reach = reach, .by_name = hashmap_create(0) };
-    bool any = false;
-    for (size_t i = 0; reach && i < index->count; i++) any = any || reach[i].handler >= 0;
+    Scan s = { .index = index, .calls = calls, .reach = reach, .by_name = hashmap_create(0) };
     if (!reach || !s.by_name) index->failed = true;
-    if (any && !index->failed) {
+    if (!index->failed) {
         const CioptNodeList *stmts = &index->program->data.block.stmts;
         for (size_t i = 0; i < stmts->count; i++) _collect_variables(stmts->nodes[i], &s);
         for (size_t i = 0; i < stmts->count; i++) _note_address(stmts->nodes[i], &s);
         _exclude_macro_words(&s);
         _scan_functions(&s, _note_use);
         _scan_functions(&s, _check_reader);
+        _describe_variables(&s);
     }
     hashmap_free(s.by_name, NULL);
     free(s.variables);

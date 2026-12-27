@@ -628,6 +628,7 @@ static unsigned _specifier_kinds(Parser *ps, TSNode part)
     unsigned kinds = source_marks_between(&ps->marks, start, start);
     if (_is(part, "type_qualifier") && _text_is(ps, part, "volatile")) kinds |= MARK_VOLATILE;
     if (_is(part, "storage_class_specifier") && _text_is(ps, part, "static")) kinds |= MARK_STATIC;
+    if (_is(part, "storage_class_specifier") && _text_is(ps, part, "extern")) kinds |= MARK_EXTERN;
     if (_says_noreturn(ps, part)) kinds |= MARK_NORETURN;
     if (_is(part, "sized_type_specifier"))      /* unsigned volatile int */
         for (uint32_t i = 0; i < ts_node_child_count(part); i++)
@@ -816,6 +817,7 @@ static CioptNode *_convert_declaration(Parser *ps, TSNode node)
             } else {
                 decl->data.var_decl.name = name;
                 decl->data.var_decl.is_static = specifiers & MARK_STATIC;
+                decl->data.var_decl.is_extern = specifiers & MARK_EXTERN;
                 decl->data.var_decl.is_volatile = _is_volatile(ps, declarator, specifiers);
                 decl->data.var_decl.is_plain_number = _is_plain_number(ps, node, declarator);
                 if (has_init) decl->data.var_decl.init = _convert_field(ps, declarator, "value");

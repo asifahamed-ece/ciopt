@@ -15,6 +15,7 @@ enum {
     MARK_STATIC = 2,
     MARK_ISR = 4,
     MARK_NORETURN = 8,
+    MARK_EXTERN = 16,
 };
 
 typedef struct {

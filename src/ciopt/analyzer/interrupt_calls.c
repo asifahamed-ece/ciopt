@@ -164,7 +164,7 @@ static bool _twins_agree(const FileIndex *index, const EmbeddedFunction *functio
 static void _note_call(Walk *w, const CallSite *site, const char *outside)
 {
     bool uncertain = !_twins_agree(w->scan->index, w->function, site->name);
-    if (!function_calls_add_step(w->calls, (CallStep){ site->target, (char *)outside, uncertain,
+    if (!call_list_add(&w->calls->steps, (CallStep){ site->target, (char *)outside, uncertain,
                                                        w->conditions }))
         w->scan->index->failed = true;
 }
@@ -584,6 +584,16 @@ static bool _is_header(const char *path)
     return length > 2 && path[length - 2] == '.' && (path[length - 1] == 'h' || path[length - 1] == 'H');
 }
 
+static void _note_callees(Scan *scan, const EmbeddedFunction *from, FunctionCalls *to)
+{
+    for (size_t c = 0; c < from->call_count; c++) {
+        const CallSite *site = &scan->index->calls[from->first_call + c];
+        if (site->target < 0 && !site->api) continue;
+        CallStep step = { .target = site->target, .name = site->target < 0 ? (char *)site->api : NULL };
+        if (!call_list_add(&to->callees, step)) scan->index->failed = true;
+    }
+}
+
 static void _describe_functions(Scan *scan)
 {
     const FileIndex *index = scan->index;
@@ -597,6 +607,8 @@ static void _describe_functions(Scan *scan)
         to->next_same = from->next_same;
         to->has_twin = from->has_twin;
         to->tests_context = from->tests_context;
+        to->asks_context = tests_context(index, from, from->node->data.func_def.body);
+        _note_callees(scan, from, to);
         to->is_visible = *from->name && (is_header || !from->node->data.func_def.is_static);
     }
 }
