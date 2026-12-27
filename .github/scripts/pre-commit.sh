@@ -4,6 +4,14 @@
 # stays in it.
 set -euo pipefail
 
+case "$(uname -s)" in
+    Linux|Darwin) ;;
+    *)
+        echo "The ciopt hook works on Linux and macOS only." >&2
+        exit 1
+        ;;
+esac
+
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 program=$root/build/pre-commit/ciopt
 
@@ -18,7 +26,7 @@ if [ ! -x "$program" ]; then
     # moves the finished program into place.
     folder=build/pre-commit.$$
     trap 'rm -rf "$root/$folder"' EXIT
-    if ! output=$(make -j4 -C "$root" BUILDDIR="$folder" CLI_BIN="$folder/program" all 2>&1); then
+    if ! output=$(make -j4 -C "$root" DEBUG=0 BUILDDIR="$folder" CLI_BIN="$folder/program" all 2>&1); then
         printf '%s\nThe ciopt hook could not build CiOpt.\n' "$output" >&2
         exit 1
     fi
