@@ -1,0 +1,2 @@
+# Scripts must keep Unix line endings when Git checks them out on Windows
+*.sh text eol=lf
