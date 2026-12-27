@@ -40,7 +40,7 @@ Put a `.ciopt.conf` file in your workspace folder, or beside the C file if no fo
 
 ## Good to know
 
-- A function is underlined for its complexity only when CiOpt rates it critical: `O(n^3)` or worse by default. The report shows every function.
+- A function is underlined for its complexity when it exceeds the complexity threshold: `O(n^3)` or worse by default. The report shows every function.
 - It also works in folders you have not marked as trusted, since your code is only read.
 - Results are estimates. Functions in other files are assumed to be `O(1)`, and loops hidden in macros are not seen. See [all limits](https://github.com/asifahamed-ece/ciopt#limits).
 - C++ is not supported.
