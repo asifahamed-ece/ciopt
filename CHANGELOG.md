@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Checks for interrupt handlers and FreeRTOS tasks: `isr_unsafe_call`, `isr_mutex`, `isr_slow_call`, `blocking_in_critical` and `task_returns`
+- `// ciopt-ignore: rule_name` silences a finding
+- Settings can be kept in `.ciopt.conf` or a file given with `--config`
+- JSON findings have `end_lineno`, and `call_path` when a finding is reached through other functions
+
 ## [0.2.0] - 2026-12-24
 
 ### Fixed

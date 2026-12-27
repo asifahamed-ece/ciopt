@@ -131,9 +131,42 @@ Calls to other functions in the same file are followed, so a loop that calls a l
 
 CiOpt also warns about recursion with no path that ends it, and recursion that solves the same subproblems repeatedly.
 
+### Interrupts and FreeRTOS
+
+| Name | Severity | Problem |
+|---|---|---|
+| `isr_unsafe_call` | critical | A FreeRTOS or CMSIS-RTOS2 call in an interrupt that needs its `FromISR` version or is never allowed there |
+| `isr_mutex` | critical | A mutex taken or given in an interrupt |
+| `isr_slow_call` | warning | `HAL_Delay`, `printf`, `malloc` and similar in an interrupt |
+| `blocking_in_critical` | critical | A blocking call between `taskENTER_CRITICAL` and `taskEXIT_CRITICAL` in the same block |
+| `task_returns` | critical | A function passed to `xTaskCreate` or a similar call whose end can be reached |
+
+These checks work within one file. Calls from a handler to other functions in that file are followed. CiOpt treats these as interrupt handlers:
+
+- Names ending in `_IRQHandler`, and `SysTick_Handler`, `PendSV_Handler` and `SVC_Handler`
+- STM32 HAL callbacks (`HAL_*Callback`), except a few Ethernet and UART abort callbacks that can also run in a task
+- Functions defined with `ISR(...)` or an `interrupt` attribute
+- Functions passed in the same file to `gpio_isr_handler_add`, `gpio_isr_register`, `esp_intr_alloc`, `esp_intr_alloc_intrstatus`, `attachInterrupt`, `irq_set_exclusive_handler` or `irq_add_shared_handler`
+- Names listed under `isr_handlers` in the [configuration file](#configuration-file)
+
+`IRAM_ATTR` alone does not make a function a handler, and neither does being a FreeRTOS or `esp_timer` timer callback.
+
 ### Unreachable code
 
-Statements after `return`, `break`, `continue`, `goto`, `exit()` or a loop that never ends.
+Statements after `return`, `break`, `continue`, `goto`, `exit()` or a loop that never ends. The name of this finding is `unreachable`.
+
+## Silence a Finding
+
+Name the rule in a comment on the line of the finding, or on a line of its own just above:
+
+```c
+gets(line);  // ciopt-ignore: unsafe_gets -- test tool, trusted input
+
+/* ciopt-ignore: realloc_in_loop */
+buffer = realloc(buffer, size + 1);
+```
+
+The rule name is required; separate several with commas. Any text after them is ignored, and `ciopt-ignore` must come first in the comment. `-` and `_` are the same. A silenced finding is left out of the reports and does not affect the exit code. The complexity of a function cannot be silenced; use `--threshold` for that.
 
 ## CLI Reference
 
@@ -151,13 +184,37 @@ ciopt --help
 | `--output`, `-o` | Write the report to this file. HTML defaults to `ciopt_report.html` |
 | `--verbose`, `-v` | Explain each result |
 | `--threshold` | Worst acceptable class, for example `"O(n)"`. Default `"O(n^2)"`. `O(n²)` works too |
+| `--config` | Read settings from this [configuration file](#configuration-file) |
+
+### Configuration file
+
+CiOpt reads the file given with `--config`. Without that option it reads `.ciopt.conf` in the current directory, if there is one.
+
+```
+# A comment needs its own line
+isr_handlers = my_uart_isr, board_tick
+isr_unsafe_calls = my_blocking_log
+disable = isr_slow_call
+exclude_dirs = Drivers, Middlewares
+threshold = O(n^2)
+```
+
+| Key | Meaning |
+|---|---|
+| `isr_handlers` | More functions to treat as interrupt handlers |
+| `isr_unsafe_calls` | More functions that must not be called in an interrupt |
+| `disable` | Rules that report nothing |
+| `exclude_dirs` | More folder names to skip; names only, not paths |
+| `threshold` | Same as `--threshold`, which wins over the file |
+
+Lists are added to the defaults, and a key may be repeated. A mistake in the file stops the analysis with exit code 1 and a message that names the line.
 
 ### Exit codes
 
 | Code | Meaning |
 |---|---|
 | `0` | Nothing critical, and nothing worse than the threshold |
-| `1` | Analysis failed: bad option, unreadable path, no C files, or the report could not be written |
+| `1` | Analysis failed: bad option or configuration file, unreadable path, no C files, or the report could not be written |
 | `2` | A function is worse than the threshold or has a critical pattern |
 
 A result of `Unknown` does not count as exceeding the threshold. Colours are only used in a terminal, and not when `NO_COLOR` is set.
@@ -190,7 +247,7 @@ A result of `Unknown` does not count as exceeding the threshold. Colours are onl
           "confidence": 0.85,
           "explanations": [{"source": "loop", "complexity": "O(n^2)", "lineno": 6, "description": "..."}],
           "warnings": [],
-          "anti_patterns": [{"name": "strcat_in_loop", "severity": "critical", "lineno": 7, "description": "...", "suggestion": "..."}],
+          "anti_patterns": [{"name": "strcat_in_loop", "severity": "critical", "lineno": 7, "end_lineno": 7, "description": "...", "suggestion": "..."}],
           "dead_code": [],
           "severity": "critical"
         }
@@ -253,6 +310,7 @@ int main(void)
 | `ciopt_analyze_source(source, filename, config)` | Analyze C code held in a string |
 | `analysis_report_free(report)` | Free a report |
 | `config_create_default()`, `config_free(config)` | Create and free settings; see `src/ciopt/config.h` |
+| `config_load_file(config, path, error, error_size)` | Add the settings of a configuration file |
 
 ## Limits
 
