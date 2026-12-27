@@ -1,4 +1,5 @@
 #include "ts_parser.h"
+#include "source_cleaner.h"
 #include <ctype.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -13,6 +14,12 @@ extern const TSLanguage *tree_sitter_c(void);
  * keeps deeply nested input from exhausting the stack anywhere. */
 #define MAX_AST_DEPTH 1000
 
+/* A name in the source text, not terminated */
+typedef struct {
+    const char *text;
+    uint32_t len;
+} Name;
+
 typedef struct {
     char *name;
     long long value;
@@ -23,9 +30,13 @@ typedef struct {
     TsParseInfo info;
     int depth;
     bool in_function;
+    SourceMarks marks;
     Constant *constants;        /* object-like macros and enumerators */
     size_t constants_count;
     size_t constants_capacity;
+    Name *isr_names;            /* prototypes that are marked as interrupts */
+    size_t isr_names_count;
+    size_t isr_names_capacity;
 } Parser;
 
 static CioptNode *_convert(Parser *ps, TSNode node);
@@ -56,6 +67,25 @@ static char *_text(Parser *ps, TSNode node)
     return text;
 }
 
+static Name _name(Parser *ps, TSNode node)
+{
+    if (ts_node_is_null(node)) return (Name){ NULL, 0 };
+    uint32_t start = ts_node_start_byte(node);
+    return (Name){ ps->source + start, ts_node_end_byte(node) - start };
+}
+
+static int _compare_names(Name a, Name b)
+{
+    int order = memcmp(a.text, b.text, a.len < b.len ? a.len : b.len);
+    return order ? order : (a.len > b.len) - (a.len < b.len);
+}
+
+static bool _text_is(Parser *ps, TSNode node, const char *text)
+{
+    Name name = _name(ps, node);
+    return name.len == strlen(text) && memcmp(name.text, text, name.len) == 0;
+}
+
 static CioptNode *_new_node(CioptNodeType type, TSNode node)
 {
     CioptNode *result = ciopt_node_create(type, (int)ts_node_start_point(node).row + 1);
@@ -77,6 +107,57 @@ static void _append(CioptNodeList *list, CioptNode *node)
 {
     if (node && ciopt_node_list_add(list, node) != 0)
         ciopt_node_free(node);
+}
+
+/* =========================================================================
+ * Declarators
+ * ========================================================================= */
+
+/* One step from a declarator towards the name in it. */
+static TSNode _inner_declarator(TSNode declarator)
+{
+    TSNode next = _field(declarator, "declarator");
+    for (uint32_t i = 0; ts_node_is_null(next) && i < ts_node_named_child_count(declarator); i++) {
+        TSNode child = ts_node_named_child(declarator, i);
+        if (strstr(ts_node_type(child), "declarator") || _is(child, "identifier"))
+            next = child;
+    }
+    return next;
+}
+
+/* Follow pointers, arrays, parentheses and parameter lists down to the name. */
+static TSNode _declared_node(TSNode declarator)
+{
+    while (!ts_node_is_null(declarator) && !_is(declarator, "identifier") &&
+           !_is(declarator, "field_identifier"))
+        declarator = _inner_declarator(declarator);
+    return declarator;
+}
+
+static char *_declared_name(Parser *ps, TSNode declarator)
+{
+    return _text(ps, _declared_node(declarator));
+}
+
+/* The innermost function_declarator, which holds the function's own
+ * parameters even when it returns a pointer or a function pointer. */
+static TSNode _function_declarator(TSNode declarator)
+{
+    TSNode found = { 0 };
+    while (!ts_node_is_null(declarator)) {
+        if (_is(declarator, "function_declarator")) found = declarator;
+        TSNode next = _field(declarator, "declarator");
+        if (ts_node_is_null(next) && _is(declarator, "parenthesized_declarator"))
+            next = ts_node_named_child(declarator, 0);
+        declarator = next;
+    }
+    return found;
+}
+
+/* The name in a parameter; K&R style parameters are bare identifiers. */
+static TSNode _param_node(TSNode param)
+{
+    return _is(param, "identifier") ? param : _declared_node(_field(param, "declarator"));
 }
 
 /* =========================================================================
@@ -177,96 +258,6 @@ static void _collect_constants(Parser *ps, TSNode node, int depth)
 }
 
 /* =========================================================================
- * Clean-up before parsing
- *
- * Tree-sitter sees the source before the preprocessor, so a few very common
- * idioms look like syntax errors. They are overwritten with spaces, which
- * keeps every line and column where it was.
- * ========================================================================= */
-
-/* Annotations that are macros and do not change what the code does. */
-static const char *_annotations[] = {
-    "__IO", "__I", "__O", "__IM", "__OM", "__IOM",                      /* CMSIS */
-    "__STATIC_INLINE", "__STATIC_FORCEINLINE", "__WEAK", "__weak",
-    "__PACKED", "__packed", "__RAM_FUNC",
-    "IRAM_ATTR", "DRAM_ATTR", "ICACHE_RAM_ATTR",                        /* ESP */
-    "__init", "__exit", "__initdata", "__exitdata", "__user",           /* Linux */
-    "__iomem", "__force", "__always_inline", "__must_check", "__cold", "__percpu",
-};
-
-static bool _is_word_char(char c)
-{
-    return isalnum((unsigned char)c) || c == '_';
-}
-
-static void _blank_annotations(char *line, size_t len)
-{
-    for (size_t i = 0; i < len;) {
-        if (!_is_word_char(line[i])) { i++; continue; }
-        size_t end = i;
-        while (end < len && _is_word_char(line[end])) end++;
-        for (size_t a = 0; a < sizeof(_annotations) / sizeof(_annotations[0]); a++)
-            if (strlen(_annotations[a]) == end - i && memcmp(line + i, _annotations[a], end - i) == 0)
-                memset(line + i, ' ', end - i);
-        i = end;
-    }
-}
-
-/* The directive on a line ("if", "endif", ...) copied to word, and the text
- * after it, or NULL if the line is not a directive. */
-static const char *_directive(const char *line, size_t len, char word[16], size_t *rest_len)
-{
-    size_t i = 0, n = 0;
-    while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
-    if (i == len || line[i] != '#') return NULL;
-    i++;
-    while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
-    while (i < len && _is_word_char(line[i]) && n < 15) word[n++] = line[i++];
-    word[n] = '\0';
-    while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
-    *rest_len = len - i;
-    return line + i;
-}
-
-static bool _tests_cplusplus(const char *word, const char *rest, size_t len)
-{
-    static const char *forms[] = { "defined(__cplusplus)", "defined (__cplusplus)", "defined __cplusplus" };
-    if (strcmp(word, "ifdef") == 0) return len >= 11 && memcmp(rest, "__cplusplus", 11) == 0;
-    if (strcmp(word, "if") != 0) return false;
-    for (size_t i = 0; i < sizeof(forms) / sizeof(forms[0]); i++)
-        if (len >= strlen(forms[i]) && memcmp(rest, forms[i], strlen(forms[i])) == 0) return true;
-    return false;
-}
-
-static void _clean_source(char *source, size_t length)
-{
-    int depth = 0;          /* #if nesting inside a C++ block, 0 when outside */
-    bool hidden = false;    /* in the C++ half, as opposed to its #else */
-    for (size_t start = 0; start < length;) {
-        const char *newline = (const char *)memchr(source + start, '\n', length - start);
-        size_t len = newline ? (size_t)(newline - (source + start)) : length - start;
-        char *line = source + start;
-        char word[16];
-        size_t rest_len = 0;
-        const char *rest = _directive(line, len, word, &rest_len);
-        bool blank = hidden;
-        if (rest && depth == 0) {
-            if (_tests_cplusplus(word, rest, rest_len)) { depth = 1; hidden = blank = true; }
-        } else if (rest) {
-            if (strncmp(word, "if", 2) == 0) depth++;
-            else if (strcmp(word, "endif") == 0 && --depth == 0) { hidden = false; blank = true; }
-            else if (depth == 1 && strncmp(word, "el", 2) == 0) { hidden = false; blank = true; }
-        }
-        if (blank) {
-            for (size_t i = 0; i < len; i++) if (line[i] != '\r') line[i] = ' ';
-        } else if (!rest) {
-            _blank_annotations(line, len);
-        }
-        start += len + 1;
-    }
-}
-
-/* =========================================================================
  * CST to AST conversion
  * ========================================================================= */
 
@@ -354,38 +345,6 @@ static void _append_children(Parser *ps, CioptNodeList *list, TSNode node, int d
     ts_tree_cursor_delete(&cursor);
 }
 
-/* Follow pointers, arrays, parentheses and parameter lists down to the name. */
-static char *_declared_name(Parser *ps, TSNode declarator)
-{
-    while (!ts_node_is_null(declarator)) {
-        if (_is(declarator, "identifier") || _is(declarator, "field_identifier"))
-            return _text(ps, declarator);
-        TSNode next = _field(declarator, "declarator");
-        for (uint32_t i = 0; ts_node_is_null(next) && i < ts_node_named_child_count(declarator); i++) {
-            TSNode child = ts_node_named_child(declarator, i);
-            if (strstr(ts_node_type(child), "declarator") || _is(child, "identifier"))
-                next = child;
-        }
-        declarator = next;
-    }
-    return NULL;
-}
-
-/* The innermost function_declarator, which holds the function's own
- * parameters even when it returns a pointer or a function pointer. */
-static TSNode _function_declarator(TSNode declarator)
-{
-    TSNode found = { 0 };
-    while (!ts_node_is_null(declarator)) {
-        if (_is(declarator, "function_declarator")) found = declarator;
-        TSNode next = _field(declarator, "declarator");
-        if (ts_node_is_null(next) && _is(declarator, "parenthesized_declarator"))
-            next = ts_node_named_child(declarator, 0);
-        declarator = next;
-    }
-    return found;
-}
-
 static CioptNode *_convert_params(Parser *ps, TSNode declarator)
 {
     TSNode function = _function_declarator(declarator);
@@ -397,9 +356,7 @@ static CioptNode *_convert_params(Parser *ps, TSNode declarator)
     if (!list) return NULL;
     for (uint32_t i = 0; i < ts_node_named_child_count(params); i++) {
         TSNode param = ts_node_named_child(params, i);
-        /* K&R style parameters are bare identifiers */
-        char *name = _is(param, "identifier") ? _text(ps, param)
-                                              : _declared_name(ps, _field(param, "declarator"));
+        char *name = _text(ps, _param_node(param));
         if (!name) continue;
         CioptNode *id = _new_node(CIOPT_NODE_IDENTIFIER, param);
         if (id) id->data.identifier.name = name;
@@ -407,6 +364,92 @@ static CioptNode *_convert_params(Parser *ps, TSNode declarator)
         _append(&list->data.block.stmts, id);
     }
     return list;
+}
+
+/* MARK_* kinds said by one part of a declaration before its declarator. The
+ * mark of a blanked annotation is at the start of the part that follows it. */
+static unsigned _specifier_kinds(Parser *ps, TSNode part)
+{
+    uint32_t start = ts_node_start_byte(part);
+    unsigned kinds = source_marks_between(&ps->marks, start, start);
+    if (_is(part, "type_qualifier") && _text_is(ps, part, "volatile")) kinds |= MARK_VOLATILE;
+    if (_is(part, "storage_class_specifier") && _text_is(ps, part, "static")) kinds |= MARK_STATIC;
+    if (_is(part, "sized_type_specifier"))      /* unsigned volatile int */
+        for (uint32_t i = 0; i < ts_node_child_count(part); i++)
+            kinds |= _specifier_kinds(ps, ts_node_child(part, i));
+    return kinds;
+}
+
+/* Marks of annotations after the parameters of a function. */
+static unsigned _trailing_kinds(Parser *ps, TSNode declarator, TSNode next)
+{
+    TSNode function = _function_declarator(declarator);
+    if (ts_node_is_null(next) || ts_node_is_null(declarator)) return 0;
+    uint32_t start = ts_node_end_byte(ts_node_is_null(function) ? declarator
+                                                                : _field(function, "parameters"));
+    return source_marks_between(&ps->marks, start, ts_node_start_byte(next));
+}
+
+/* A pointer is volatile when the qualifier follows its own `*`, anything else
+ * when it is among the specifiers. */
+static bool _is_volatile(Parser *ps, TSNode declarator, unsigned specifiers)
+{
+    TSNode pointer = { 0 };
+    for (; !ts_node_is_null(declarator); declarator = _inner_declarator(declarator))
+        if (_is(declarator, "pointer_declarator")) pointer = declarator;
+    if (ts_node_is_null(pointer)) return specifiers & MARK_VOLATILE;
+    TSNode inner = _inner_declarator(pointer);
+    if (ts_node_is_null(inner)) return false;
+    for (uint32_t i = 0; i < ts_node_named_child_count(pointer); i++) {
+        TSNode child = ts_node_named_child(pointer, i);
+        if (_is(child, "type_qualifier") && _text_is(ps, child, "volatile")) return true;
+    }
+    return source_marks_between(&ps->marks, ts_node_start_byte(pointer) + 1,
+                                ts_node_start_byte(inner)) & MARK_VOLATILE;
+}
+
+static void _add_isr_name(Parser *ps, Name name)
+{
+    if (!name.text) return;
+    if (ps->isr_names_count == ps->isr_names_capacity) {
+        size_t capacity = ps->isr_names_capacity ? ps->isr_names_capacity * 2 : 8;
+        Name *grown = (Name *)realloc(ps->isr_names, capacity * sizeof(Name));
+        if (!grown) return;
+        ps->isr_names = grown;
+        ps->isr_names_capacity = capacity;
+    }
+    ps->isr_names[ps->isr_names_count++] = name;
+}
+
+static int _compare_isr_names(const void *a, const void *b)
+{
+    return _compare_names(*(const Name *)a, *(const Name *)b);
+}
+
+/* An attribute on the prototype holds for the definition too. */
+static void _apply_isr_prototypes(Parser *ps, CioptNode *program)
+{
+    if (!program || ps->isr_names_count == 0) return;
+    qsort(ps->isr_names, ps->isr_names_count, sizeof(Name), _compare_isr_names);
+    for (size_t i = 0; i < program->data.block.stmts.count; i++) {
+        CioptNode *node = program->data.block.stmts.nodes[i];
+        if (node->type != CIOPT_NODE_FUNCTION_DEF) continue;
+        Name name = { node->data.func_def.name, (uint32_t)strlen(node->data.func_def.name) };
+        if (bsearch(&name, ps->isr_names, ps->isr_names_count, sizeof(Name), _compare_isr_names))
+            node->data.func_def.is_isr = true;
+    }
+}
+
+static unsigned _function_kinds(Parser *ps, TSNode node)
+{
+    TSNode declarator = _field(node, "declarator");
+    unsigned kinds = _trailing_kinds(ps, declarator, _field(node, "body"));
+    for (uint32_t i = 0; i < ts_node_child_count(node); i++) {
+        TSNode part = ts_node_child(node, i);
+        kinds |= _specifier_kinds(ps, part);
+        if (ts_node_eq(part, declarator)) break;
+    }
+    return kinds;
 }
 
 static CioptNode *_convert_function(Parser *ps, TSNode node)
@@ -422,6 +465,9 @@ static CioptNode *_convert_function(Parser *ps, TSNode node)
     }
     func->data.func_def.params = _convert_params(ps, declarator);
     func->data.func_def.has_syntax_error = ts_node_has_error(node);
+    unsigned kinds = _function_kinds(ps, node);
+    func->data.func_def.is_static = kinds & MARK_STATIC;
+    func->data.func_def.is_isr = kinds & MARK_ISR;
     bool outer = ps->in_function;
     ps->in_function = true;
     func->data.func_def.body = _convert_field(ps, node, "body");
@@ -435,12 +481,21 @@ static CioptNode *_convert_declaration(Parser *ps, TSNode node)
 {
     CioptNode *group = _new_node(CIOPT_NODE_COMMA, node);
     if (!group) return NULL;
+    unsigned specifiers = 0;
+    bool in_specifiers = true;
+    TSNode prototype = { 0 };       /* the function before the current `,` or `;` */
     TSTreeCursor cursor = ts_tree_cursor_new(node);
     if (ts_tree_cursor_goto_first_child(&cursor)) {
         do {
             const char *field = ts_tree_cursor_current_field_name(&cursor);
-            if (!field || strcmp(field, "declarator") != 0) continue;
             TSNode declarator = ts_tree_cursor_current_node(&cursor);
+            if (in_specifiers) specifiers |= _specifier_kinds(ps, declarator);
+            if (!ts_node_is_null(prototype) &&
+                ((specifiers | _trailing_kinds(ps, prototype, declarator)) & MARK_ISR))
+                _add_isr_name(ps, _name(ps, _declared_node(prototype)));
+            prototype = (TSNode){ 0 };
+            if (!field || strcmp(field, "declarator") != 0) continue;
+            in_specifiers = false;
             bool has_init = _is(declarator, "init_declarator");
             TSNode function = _function_declarator(declarator);
             bool is_function = !has_init && !ts_node_is_null(function) &&
@@ -451,8 +506,11 @@ static CioptNode *_convert_declaration(Parser *ps, TSNode node)
             char *name = _declared_name(ps, declarator);
             if (is_function) {
                 decl->data.func_decl.name = name;
+                prototype = declarator;
             } else {
                 decl->data.var_decl.name = name;
+                decl->data.var_decl.is_static = specifiers & MARK_STATIC;
+                decl->data.var_decl.is_volatile = _is_volatile(ps, declarator, specifiers);
                 if (has_init) decl->data.var_decl.init = _convert_field(ps, declarator, "value");
             }
             _append(&group->data.comma.exprs, decl);
@@ -767,26 +825,28 @@ CioptNode *ts_parse_c_buffer(const char *source, size_t length, TsParseInfo *inf
     }
     memcpy(cleaned, source, length);
     cleaned[length] = '\0';
-    _clean_source(cleaned, length);
+    Parser ps = { .source = cleaned };
+    source_clean(cleaned, length, &ps.marks);
     source = cleaned;
     TSTree *tree = ts_parser_set_language(parser, tree_sitter_c())
         ? ts_parser_parse_string(parser, NULL, source, (uint32_t)length) : NULL;
     CioptNode *program = NULL;
     if (tree) {
         TSNode root = ts_tree_root_node(tree);
-        Parser ps = { .source = source };
         if (ts_node_has_error(root)) ps.info.first_error_line = _first_error_line(root);
         _collect_constants(&ps, root, 0);
         if (ps.constants_count > 1)
             qsort(ps.constants, ps.constants_count, sizeof(Constant), _compare_constants);
 
         program = _convert_group(&ps, root, CIOPT_NODE_PROGRAM);
+        _apply_isr_prototypes(&ps, program);
         if (info) *info = ps.info;
-
-        for (size_t i = 0; i < ps.constants_count; i++) free(ps.constants[i].name);
-        free(ps.constants);
         ts_tree_delete(tree);
     }
+    for (size_t i = 0; i < ps.constants_count; i++) free(ps.constants[i].name);
+    free(ps.constants);
+    free(ps.isr_names);
+    source_marks_free(&ps.marks);
     ts_parser_delete(parser);
     free(cleaned);
     return program;

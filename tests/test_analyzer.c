@@ -242,6 +242,174 @@ static void test_nlogn_loop_with_call(void)
     config_free(config);
 }
 
+/* First node of a type with a name, anywhere below node. */
+typedef struct {
+    CioptNodeType type;
+    const char *name;
+    const CioptNode *found;
+} NodeSearch;
+
+static void find_visit(CioptNode *node, void *ctx)
+{
+    NodeSearch *search = (NodeSearch *)ctx;
+    const char *name = node->type == CIOPT_NODE_FUNCTION_DEF ? node->data.func_def.name
+                     : node->type == CIOPT_NODE_VARIABLE_DECL ? node->data.var_decl.name
+                     : node->type == CIOPT_NODE_IDENTIFIER ? node->data.identifier.name : NULL;
+    if (!search->found && node->type == search->type && name && strcmp(name, search->name) == 0)
+        search->found = node;
+    ciopt_node_visit_children(node, find_visit, ctx);
+}
+
+static const CioptNode *find_node(const CioptNode *root, CioptNodeType type, const char *name)
+{
+    NodeSearch search = { type, name, NULL };
+    ciopt_node_visit_children(root, find_visit, &search);
+    return search.found;
+}
+
+static CioptNode *parse_clean(const char *code)
+{
+    TsParseInfo info;
+    CioptNode *root = ts_parse_c_buffer(code, strlen(code), &info);
+    if (info.first_error_line) printf("syntax error in line %d of: %s\n", info.first_error_line, code);
+    TEST("no syntax error", root && info.first_error_line == 0);
+    return root;
+}
+
+/* Expect a function f with these flags. */
+static void check_function(const char *code, bool is_isr, bool is_static)
+{
+    CioptNode *root = parse_clean(code);
+    const CioptNode *f = find_node(root, CIOPT_NODE_FUNCTION_DEF, "f");
+    TEST(code, f && f->data.func_def.is_isr == is_isr && f->data.func_def.is_static == is_static);
+    ciopt_node_free(root);
+}
+
+/* Expect a variable x with these flags. */
+static void check_variable(const char *code, bool is_volatile, bool is_static)
+{
+    CioptNode *root = parse_clean(code);
+    const CioptNode *x = find_node(root, CIOPT_NODE_VARIABLE_DECL, "x");
+    TEST(code, x && x->data.var_decl.is_volatile == is_volatile &&
+               x->data.var_decl.is_static == is_static);
+    ciopt_node_free(root);
+}
+
+static void test_function_flags(void)
+{
+    check_function("void f(void) {}", false, false);
+    check_function("static void f(void) {}", false, true);
+    check_function("static inline int *f(void) { return 0; }", false, true);
+    check_function("__STATIC_INLINE void f(void) {}", false, true);
+    check_function("__STATIC_FORCEINLINE\nvoid f(void) {}", false, true);
+    check_function("void f(void) { static int x; }", false, false);
+    check_function("static int y; void f(void) {}", false, false);
+
+    check_function("ISR(f) {}", true, false);
+    check_function("ISR(f, ISR_NOBLOCK) {}", true, false);
+    check_function("ISR( f ,\r\n  ISR_NOBLOCK, ISR_NAKED )\r\n{}", true, false);
+    check_function("#include <a.h>\nSIGNAL(f) {}", true, false);
+    check_function("SIGNAL(f, ISR_BLOCK) {}", true, false);
+    check_function("ISR(g) {} void f(void) {}", false, false);
+
+    check_function("void __attribute__((interrupt)) f(void) {}", true, false);
+    check_function("static void __attribute__((__interrupt__, no_auto_psv)) f(void) {}", true, true);
+    check_function("__attribute__((interrupt(\"IRQ\"))) void f(void) {}", true, false);
+    check_function("__attribute__((used))\n__attribute__((interrupt))\nvoid f(void) {}", true, false);
+    check_function("void f(void) __attribute__((interrupt)) {}", true, false);
+    check_function("void f(void) __attribute__((interrupt(\"IRQ\"))); void f(void) {}", true, false);
+    check_function("void f(void), g(void) __attribute__((interrupt)); void f(void) {}", false, false);
+    check_function("void f(void) __attribute__((interrupt)), g(void); void f(void) {}", true, false);
+    check_function("void __attribute__((section(\"interrupt\"))) f(void) {}", false, false);
+    check_function("void __attribute__((section(interrupt))) f(void) {}", false, false);
+    check_function("void __attribute__((interrupt)) g(void) {} void f(void) {}", false, false);
+
+    check_function("__irq void f(void) {}", true, false);
+    check_function("static __irq void f(void) {}", true, true);
+    check_function("void __irq f(void) {}", true, false);
+    check_function("__irq void f(void); void f(void) {}", true, false);
+    check_function("__interrupt void f(void) {}", true, false);
+    check_function("void __interrupt() f(void) {}", true, false);
+    check_function("void __interrupt(high_priority) f(void) {}", true, false);
+    check_function("void __interrupt(irq(TMR0), base(8)) f(void) {}", true, false);
+    check_function("void f(void) { __interrupt(1); __irq(); int __irq = 2; }", false, false);
+
+    check_function("void IRAM_ATTR f(void) {}", false, false);
+    check_function("RTC_IRAM_ATTR static void f(void) {}", false, true);
+}
+
+static void test_variable_flags(void)
+{
+    check_variable("int x;", false, false);
+    check_variable("static int x = 1;", false, true);
+    check_variable("void g(void) { static volatile int x; }", true, true);
+    check_variable("volatile int x;", true, false);
+    check_variable("int volatile x = 2;", true, false);
+    check_variable("unsigned volatile int x;", true, false);
+    check_variable("extern const volatile int x[4];", true, false);
+    check_variable("volatile int *x;", false, false);
+    check_variable("int *volatile x;", true, false);
+    check_variable("int *volatile *x;", false, false);
+    check_variable("int **volatile x = 0;", true, false);
+    check_variable("int *volatile x[4];", true, false);
+    check_variable("volatile int (*x)[4];", false, false);
+    check_variable("void (*volatile x)(void);", true, false);
+    check_variable("volatile int y, *x;", false, false);
+    check_variable("volatile int *y, x;", true, false);
+    check_variable("struct { volatile int y; } x;", false, false);
+    check_variable("volatile struct { int y; } x;", true, false);
+
+    check_variable("__IO int x;", true, false);
+    check_variable("static __I int x = 3;", true, true);
+    check_variable("int __O /* why */ x;", true, false);
+    check_variable("unsigned __IOM int x;", true, false);
+    check_variable("__IM int x[4];", true, false);
+    check_variable("__OM int *x;", false, false);
+    check_variable("int __IO *x;", false, false);
+    check_variable("int * __IO x;", true, false);
+    check_variable("int * __IO *x;", false, false);
+    check_variable("int * __IO y, *x;", false, false);
+    check_variable("struct { __IO int y; } x;", false, false);
+    check_variable("int y = (__IO int)3, x;", false, false);
+    check_variable("__IO int y; int x;", false, false);
+}
+
+static void test_positions(void)
+{
+    CioptNode *root = parse_clean("/* __IO\r\n */ __IO int a;\r\n"
+                                  "ISR(v, A,\r\n B) {\r\n  __ASM volatile (\"nop\"); a = b; }\r\n");
+    const CioptNode *f = find_node(root, CIOPT_NODE_FUNCTION_DEF, "v");
+    const CioptNode *b = find_node(root, CIOPT_NODE_IDENTIFIER, "b");
+    const CioptNode *a = find_node(root, CIOPT_NODE_VARIABLE_DECL, "a");
+    TEST("function keeps its lines", f && f->lineno == 3 && f->end_lineno == 5 && f->col_offset == 0);
+    TEST("identifier keeps its column", b && b->lineno == 5 && b->col_offset == 30);
+    TEST("variable keeps its column", a && a->lineno == 2 && a->col_offset == 13);
+    ciopt_node_free(root);
+}
+
+/* Input that ends in the middle of something. The buffer has no terminator, so
+ * the sanitizers see any read past its end. */
+static void test_unfinished_input(void)
+{
+    static const char *const cases[] = {
+        "", "/", "/*", "/* *", "//", "// \\", "\"", "\"\\", "'", "'\\", "\\", "\\\r", "#", "#define A \\",
+        "#define A \\\r", "__IO", "__irq", "__irq void f", "__interrupt(", "__interrupt()",
+        "ISR", "ISR(", "ISR(a", "ISR(a,", "ISR(a, b", "ISR(a, b)", "ISR(a, b) {", "__attribute__",
+        "__attribute__((", "__attribute__((interrupt", "__attribute__((interrupt))", "__ASM", "1'",
+        "#undef", "#undef \n", "enum { a", "void f(int a", "void f() __attribute__((interrupt)",
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        size_t length = strlen(cases[i]);
+        char *buffer = (char *)malloc(length ? length : 1);
+        if (!buffer) continue;
+        memcpy(buffer, cases[i], length);
+        CioptNode *root = ts_parse_c_buffer(buffer, length, NULL);
+        TEST("unfinished input is parsed", root != NULL);
+        ciopt_node_free(root);
+        free(buffer);
+    }
+}
+
 int main(void)
 {
     printf("=== Running CiOpt Comprehensive Analyzer Tests ===\n\n");
@@ -255,6 +423,10 @@ int main(void)
     test_reporters();
     test_nlogn_nested_loops();
     test_nlogn_loop_with_call();
+    test_function_flags();
+    test_variable_flags();
+    test_positions();
+    test_unfinished_input();
 
     printf("\n=== Summary: %d passed, %d failed ===\n", tests_passed, tests_failed);
     return tests_failed > 0 ? 1 : 0;
