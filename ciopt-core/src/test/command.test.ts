@@ -180,7 +180,8 @@ suite('Analyze command', () => {
             const document = await vscode.workspace.openTextDocument(file);
             await vscode.window.showTextDocument(document);
             await setAnalyzeOnSave(true);
-            await replaceText(document, source);
+            // An unchanged file would not be saved
+            await replaceText(document, source + '\n\n');
             await until(() => underlines().length === 2, 'findings are shown');
             // Changing the language closes the document and opens it again at once.
             // VS Code may keep the document of a closed tab for some minutes.
