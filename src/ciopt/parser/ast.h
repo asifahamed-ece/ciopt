@@ -76,6 +76,14 @@ typedef struct {
     size_t capacity;
 } CioptNodeList;
 
+/* A macro with parameters, or one that is only another name or a call. The body
+ * has no comments and is on one line. */
+typedef struct {
+    char *name;
+    char *body;
+    int lineno;
+} CioptMacro;
+
 /* AST node */
 struct CioptNode {
     CioptNodeType type;
@@ -92,6 +100,12 @@ struct CioptNode {
 
     union {
         struct {
+            CioptNodeList stmts;     /* first, so that block.stmts is the same */
+            CioptMacro *macros;      /* by name, then by line */
+            size_t macros_count;
+        } program;
+
+        struct {
             char *name;
             CioptNode *body;
             CioptNode *params;   /* parameter list */
@@ -99,12 +113,14 @@ struct CioptNode {
             bool has_syntax_error;   /* some of the body was not understood */
             bool is_static;
             bool is_isr;             /* ISR(...) or an interrupt attribute */
+            bool is_noreturn;
         } func_def;
 
         struct {
             char *name;
             CioptNode *body;
             CioptNode *params;
+            bool is_noreturn;
         } func_decl;
 
         struct {
@@ -193,6 +209,7 @@ struct CioptNode {
 
         struct {
             long long value;
+            bool is_exact;           /* false when value only stands in for a constant */
         } int_literal;
 
         struct {
@@ -251,6 +268,9 @@ int ciopt_node_list_add(CioptNodeList *list, CioptNode *node);
  * All analyzers walk the tree through this, so no node type is overlooked. */
 typedef void (*CioptVisitor)(CioptNode *child, void *ctx);
 void ciopt_node_visit_children(const CioptNode *node, CioptVisitor visit, void *ctx);
+
+/* The last macro of that name in the program, or NULL. */
+const CioptMacro *ciopt_find_macro(const CioptNode *program, const char *name);
 
 /* Free an AST node, all its children and all its strings. */
 void ciopt_node_free(CioptNode *node);

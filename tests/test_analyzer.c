@@ -1,3 +1,4 @@
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -253,6 +254,7 @@ static void find_visit(CioptNode *node, void *ctx)
 {
     NodeSearch *search = (NodeSearch *)ctx;
     const char *name = node->type == CIOPT_NODE_FUNCTION_DEF ? node->data.func_def.name
+                     : node->type == CIOPT_NODE_FUNCTION_DECL ? node->data.func_decl.name
                      : node->type == CIOPT_NODE_VARIABLE_DECL ? node->data.var_decl.name
                      : node->type == CIOPT_NODE_CALL ? node->data.call.name
                      : node->type == CIOPT_NODE_IDENTIFIER ? node->data.identifier.name : NULL;
@@ -466,6 +468,105 @@ static void test_ordinary_calls(void)
     TEST("returned after a cast", calls_interrupt("if (n) n++; else return (int)__interrupt(1);"));
 }
 
+static void check_noreturn(const char *code, bool expected)
+{
+    CioptNode *root = parse_clean(code);
+    const CioptNode *def = find_node(root, CIOPT_NODE_FUNCTION_DEF, "f");
+    const CioptNode *decl = find_node(root, CIOPT_NODE_FUNCTION_DECL, "f");
+    TEST(code, (def || decl) && (!def || def->data.func_def.is_noreturn == expected) &&
+               (!decl || decl->data.func_decl.is_noreturn == expected));
+    ciopt_node_free(root);
+}
+
+static void test_noreturn(void)
+{
+    check_noreturn("void f(void) {}", false);
+    check_noreturn("void f(void);", false);
+    check_noreturn("_Noreturn void f(void) {}", true);
+    check_noreturn("static _Noreturn void f(void);", true);
+    check_noreturn("noreturn void f(void) {}", true);
+    check_noreturn("[[noreturn]] void f(void) {}", true);
+    check_noreturn("[[noreturn]] static void f(void);", true);
+    check_noreturn("[[deprecated]] void f(void);", false);
+    check_noreturn("__attribute__((noreturn)) void f(void) {}", true);
+    check_noreturn("void __attribute__((used, __noreturn__)) f(void) {}", true);
+    check_noreturn("void f(void) __attribute__((noreturn));", true);
+    check_noreturn("void f(void) __attribute__((noreturn)); void f(void) {}", true);
+    check_noreturn("void f(void), g(void) __attribute__((noreturn)); void f(void) {}", false);
+    check_noreturn("__NO_RETURN void f(void) {}", true);
+    check_noreturn("void __NO_RETURN f(void);", true);
+    check_noreturn("__NO_RETURN static void f(void); static void f(void) {}", true);
+    check_noreturn("void f(void) __NO_RETURN;", true);
+    check_noreturn("__declspec(noreturn) void f(void) {}", true);
+    check_noreturn("__attribute__((noreturn)) void g(void); void f(void) {}", false);
+    check_function("void __attribute__((interrupt, noreturn)) f(void) {}", true, false);
+}
+
+/* Expect the argument of g(...) to be a number that is exact or stands in. */
+static void check_argument(const char *code, bool exact, long long value)
+{
+    CioptNode *root = parse_clean(code);
+    const CioptNode *g = find_node(root, CIOPT_NODE_CALL, "g");
+    const CioptNode *arg = g && g->data.call.args.count ? g->data.call.args.nodes[0] : NULL;
+    while (arg && arg->type == CIOPT_NODE_CAST) arg = arg->data.cast.expr;
+    TEST(code, arg && arg->type == CIOPT_NODE_INT_LITERAL &&
+               arg->data.int_literal.is_exact == exact && arg->data.int_literal.value == value);
+    ciopt_node_free(root);
+}
+
+static void test_exact_values(void)
+{
+    check_argument("void f(void) { g(7); }", true, 7);
+    check_argument("void f(void) { g(0x10UL); }", true, 16);
+    check_argument("void f(void) { g(false); }", true, 0);
+    check_argument("#define WAIT 0\nvoid f(void) { g(WAIT); }", true, 0);
+    check_argument("#define WAIT (0U)\nvoid f(void) { g((int)WAIT); }", true, 0);
+    check_argument("#define WAIT 0xffffffffUL /* ever */\nvoid f(void) { g(WAIT); }", true, 0xffffffffLL);
+    check_argument("#define WAIT (2 * 5)\nvoid f(void) { g(WAIT); }", false, 2);
+    check_argument("#define WAIT 99999999999999999999\nvoid f(void) { g(WAIT); }", false, LLONG_MAX);
+    check_argument("#if A\n#define WAIT 3\n#else\n#define WAIT 0\n#endif\nvoid f(void) { g(WAIT); }", false, 0);
+    check_argument("#define WAIT 4\n#define WAIT 4\nvoid f(void) { g(WAIT); }", true, 4);
+    check_argument("void f(void) { g(WAIT); }\n#define WAIT 4\n", false, 4);
+    check_argument("enum { A = 0 }; void f(void) { g(A); }", true, 0);
+    check_argument("enum { A = (-1) }; void f(void) { g((A)); }", true, -1);
+    check_argument("enum { A, B, C = 7, D }; void f(void) { g(B); }", true, 1);
+    check_argument("enum { A, B, C = 7, /* c */ D }; void f(void) { g(D); }", true, 8);
+    check_argument("enum { A = 1 << 3, B }; void f(void) { g(A); }", false, 2);
+    check_argument("enum { A = 1 << 3, B }; void f(void) { g(B); }", false, 2);
+    check_argument("enum { A,\n#ifdef X\nX1,\n#endif\nB }; void f(void) { g(B); }", false, 2);
+    check_argument("void f(void) { enum { A = 9 }; g(A); }", true, 9);
+}
+
+static void check_macro(const char *code, const char *name, const char *body, int lineno)
+{
+    CioptNode *root = ts_parse_c_buffer(code, strlen(code), NULL);
+    const CioptMacro *macro = ciopt_find_macro(root, name);
+    TEST(code, body ? macro && strcmp(macro->body, body) == 0 && macro->lineno == lineno : !macro);
+    ciopt_node_free(root);
+}
+
+static void test_macros(void)
+{
+    check_macro("int a;\n#define LOCK() enter(1)\n", "LOCK", "enter(1)", 2);
+    check_macro("#define LOCK() enter()", "LOCKS", NULL, 0);
+    check_macro("#define LOCK() enter()", "LOC", NULL, 0);
+    check_macro("/*\r\n*/ # define M(a, b) do { a; \\\r\n  b /* c\r\n d */; } while (0) // e\r\nint x;",
+                "M", "do { a;   b  ; } while (0)", 2);
+    check_macro("#define M(a, \\\n b) a\\\nb\n", "M", "ab", 1);
+    check_macro("#define M(s) p(\"// /* \\\"\", ')', s)", "M", "p(\"// /* \\\"\", ')', s)", 1);
+    check_macro("#define M(x) one\n#undef M\n\n#define M(x) two\n", "M", "two", 4);
+    check_macro("#define M(...)\n", "M", "", 1);
+    check_macro("#define M (x) + 1\n", "M", NULL, 0);
+    check_macro("#define printf my_printf // c\n", "printf", "my_printf", 1);
+    check_macro("#define UNLOCK taskEXIT_CRITICAL", "UNLOCK", "taskEXIT_CRITICAL", 1);
+    check_macro("#define UNLOCK exit_critical (&mux, f(2))", "UNLOCK", "exit_critical (&mux, f(2))", 1);
+    check_macro("#define N 5\n", "N", NULL, 0);
+    check_macro("#define N f(1) + g(2)\n", "N", NULL, 0);
+    check_macro("#define N\n", "N", NULL, 0);
+    check_macro("// #define M() x\nchar *s = \"\\\n#define M() x\";\n", "M", NULL, 0);
+    TEST("no macro without a tree", ciopt_find_macro(NULL, "M") == NULL);
+}
+
 /* Input that ends in the middle of something. The buffer has no terminator, so
  * the sanitizers see any read past its end. */
 static void test_unfinished_input(void)
@@ -475,7 +576,7 @@ static void test_unfinished_input(void)
         "#define A \\\r", "__IO", "__irq", "__irq void f", "__interrupt(", "__interrupt()",
         "ISR", "ISR(", "ISR(a", "ISR(a,", "ISR(a, b", "ISR(a, b)", "ISR(a, b) {", "ISR(a) __irq", "void f() __irq", "int x FASTRUN", "__attribute__",
         "__attribute__((", "__attribute__((interrupt", "__attribute__((interrupt))", "__ASM", "1'",
-        "#undef", "#undef \n", "enum { a", "void f(int a", "void f() __attribute__((interrupt)",
+        "#define", "#define M", "#define M(", "#define M(a", "#define M() \"", "#define M f(", "#undef", "#undef \n", "enum { a", "void f(int a", "void f() __attribute__((interrupt)",
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         size_t length = strlen(cases[i]);
@@ -508,6 +609,9 @@ int main(void)
     test_function_names();
     test_ordinary_names();
     test_ordinary_calls();
+    test_noreturn();
+    test_exact_values();
+    test_macros();
     test_unfinished_input();
 
     printf("\n=== Summary: %d passed, %d failed ===\n", tests_passed, tests_failed);

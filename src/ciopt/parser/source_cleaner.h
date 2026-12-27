@@ -13,6 +13,7 @@ enum {
     MARK_VOLATILE = 1,
     MARK_STATIC = 2,
     MARK_ISR = 4,
+    MARK_NORETURN = 8,
 };
 
 typedef struct {

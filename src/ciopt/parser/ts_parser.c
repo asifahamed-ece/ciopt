@@ -1,6 +1,8 @@
 #include "ts_parser.h"
+#include "macro_table.h"
 #include "source_cleaner.h"
 #include <ctype.h>
+#include <errno.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -35,11 +37,22 @@ typedef struct {
     uint32_t begin, end;
     size_t outer;               /* the next binding to try when this has ended */
     BindingKind kind;
-    long long value;
+    long long value;            /* what the complexity estimate works with */
+    long long exact_value;
+    bool is_exact;              /* exact_value is known */
 } Binding;
+
+typedef struct {
+    Name name;
+    unsigned kinds;             /* MARK_* */
+} Prototype;
 
 #define NO_BINDING SIZE_MAX
 #define FILE_SCOPE UINT32_MAX
+
+/* The exact value rarely matters, only that it is fixed. This one is used for
+ * constants that are not plain numbers: any small value but 0 and 1 would do. */
+#define STAND_IN 2
 
 typedef struct {
     const char *source;
@@ -50,9 +63,10 @@ typedef struct {
     Binding *bindings;          /* by name, then by begin */
     size_t bindings_count;
     size_t bindings_capacity;
-    Name *isr_names;            /* prototypes that are marked as interrupts */
-    size_t isr_names_count;
-    size_t isr_names_capacity;
+    bool is_argument;           /* converting a whole argument of a call */
+    Prototype *prototypes;      /* those that say something about the definition */
+    size_t prototypes_count;
+    size_t prototypes_capacity;
 } Parser;
 
 static CioptNode *_convert(Parser *ps, TSNode node);
@@ -105,7 +119,7 @@ static int _compare_names(Name a, Name b)
 static bool _text_is(Parser *ps, TSNode node, const char *text)
 {
     Name name = _name(ps, node);
-    return name.len == strlen(text) && memcmp(name.text, text, name.len) == 0;
+    return name.text && name.len == strlen(text) && memcmp(name.text, text, name.len) == 0;
 }
 
 static CioptNode *_new_node(CioptNodeType type, TSNode node)
@@ -243,6 +257,7 @@ static void _add_file_constant(Parser *ps, Binding binding)
     _add_binding(ps, binding);
     binding.kind = BINDING_EARLY;
     binding.begin = binding.end = 0;
+    binding.is_exact = false;
     _add_binding(ps, binding);
 }
 
@@ -255,15 +270,19 @@ static int _compare_bindings(const void *a, const void *b)
     return (x->value > y->value) - (x->value < y->value);
 }
 
-/* The exact value rarely matters, only that it is fixed. When it is not a
- * plain number, 2 stands in: any small value other than 0 and 1 would do. */
-static long long _constant_value(const char *text)
+/* The value of a plain number, maybe in parentheses, or else STAND_IN. */
+static bool _plain_number(const char *text, long long *value)
 {
     while (*text == '(' || isspace((unsigned char)*text)) text++;
     char *end;
-    long long value = strtoll(text, &end, 0);
+    errno = 0;
+    *value = strtoll(text, &end, 0);
+    bool in_range = errno == 0;
+    bool complete = end != text;
     while (*end && strchr("uUlL) \t", *end)) end++;
-    return end != text && *end == '\0' ? value : 2;
+    if (complete && *end == '\0') return in_range;
+    *value = STAND_IN;
+    return false;
 }
 
 static void _collect_macro(Parser *ps, TSNode node)
@@ -273,10 +292,13 @@ static void _collect_macro(Parser *ps, TSNode node)
     char *comment = strstr(value, "/*");
     if (!comment) comment = strstr(value, "//");
     if (comment) *comment = '\0';
-    if (_is_constant_text(value))
-        _add_file_constant(ps, (Binding){ .name = _name(ps, _field(node, "name")),
-                                          .begin = ts_node_start_byte(node), .end = FILE_SCOPE,
-                                          .value = _constant_value(value) });
+    if (_is_constant_text(value)) {
+        Binding macro = { .name = _name(ps, _field(node, "name")),
+                          .begin = ts_node_start_byte(node), .end = FILE_SCOPE };
+        macro.is_exact = _plain_number(value, &macro.value);
+        macro.exact_value = macro.value;
+        _add_file_constant(ps, macro);
+    }
     free(value);
 }
 
@@ -316,10 +338,22 @@ static void _collect_params(Parser *ps, TSNode function)
     }
 }
 
-static void _collect_enumerator(Parser *ps, TSNode node, uint32_t scope_end)
+/* The value of the next enumerator without one of its own */
+typedef struct {
+    long long next;
+    bool known;
+} EnumCounter;
+
+static void _collect_enumerator(Parser *ps, TSNode node, uint32_t scope_end, EnumCounter *counter)
 {
+    char *text = _text(ps, _field(node, "value"));
+    if (text) counter->known = _plain_number(text, &counter->next);
+    free(text);
     Binding binding = { .name = _name(ps, _field(node, "name")), .begin = ts_node_end_byte(node),
-                        .end = scope_end, .value = 2 };
+                        .end = scope_end, .value = STAND_IN,
+                        .exact_value = counter->next, .is_exact = counter->known };
+    if (counter->next < LLONG_MAX) counter->next++;
+    else counter->known = false;
     if (scope_end == FILE_SCOPE) _add_file_constant(ps, binding);
     else _add_binding(ps, binding);
 }
@@ -342,20 +376,25 @@ static void _collect_bindings(Parser *ps, TSNode node, Ends ends, int depth)
     if (depth > MAX_AST_DEPTH) return;
     if (_is(node, "preproc_def")) { _collect_macro(ps, node); return; }
     if (_is(node, "preproc_call")) { _collect_undef(ps, node, ends.branch); return; }
-    if (_is(node, "enumerator")) { _collect_enumerator(ps, node, ends.scope); return; }
     if (_is_conditional_group(node) || _is(node, "preproc_else")) ends.branch = _branch_end(node);
     Ends outer = ends;
     bool is_function = _is(node, "function_definition");
     if (is_function) _collect_params(ps, node);
     if (is_function || _is(node, "compound_statement") || _is(node, "for_statement"))
         ends.scope = ts_node_end_byte(node);
+    EnumCounter counter = { 0, _is(node, "enumerator_list") };
     bool declares_locals = ends.scope != FILE_SCOPE && _is(node, "declaration");
 
     TSTreeCursor cursor = ts_tree_cursor_new(node);
     if (ts_tree_cursor_goto_first_child(&cursor)) {
         do {
             TSNode child = ts_tree_cursor_current_node(&cursor);
-            if (!ts_node_is_named(child)) continue;
+            if (!ts_node_is_named(child) || _is(child, "comment")) continue;
+            if (_is(child, "enumerator")) {
+                _collect_enumerator(ps, child, ends.scope, &counter);
+                continue;
+            }
+            counter.known = false;      /* #if: the enumerators in it may count */
             const char *field = is_function || declares_locals
                 ? ts_tree_cursor_current_field_name(&cursor) : NULL;
             if (declares_locals && field && strcmp(field, "declarator") == 0)
@@ -366,6 +405,20 @@ static void _collect_bindings(Parser *ps, TSNode node, Ends ends, int depth)
         } while (ts_tree_cursor_goto_next_sibling(&cursor));
     }
     ts_tree_cursor_delete(&cursor);
+}
+
+/* A constant defined with different values has none that is certain. */
+static void _check_exact(Binding *all, size_t first, size_t end)
+{
+    const Binding *seen = NULL;
+    bool certain = true;
+    for (size_t i = first; i < end; i++) {
+        if (all[i].kind != BINDING_CONSTANT || all[i].end != FILE_SCOPE) continue;
+        if (!all[i].is_exact || (seen && seen->exact_value != all[i].exact_value)) certain = false;
+        seen = &all[i];
+    }
+    for (size_t i = first; i < end && !certain; i++)
+        if (all[i].end == FILE_SCOPE) all[i].is_exact = false;
 }
 
 /* Complete the bindings of one name: the early one lasts until the first
@@ -402,6 +455,7 @@ static void _prepare_bindings(Parser *ps)
         if (!constant) continue;
         size_t count = end - first;
         memmove(all + kept, all + first, count * sizeof(Binding));
+        _check_exact(all, kept, kept + count);
         _link_bindings(all, kept, kept + count);
         kept += count;
     }
@@ -531,6 +585,18 @@ static CioptNode *_convert_params(Parser *ps, TSNode declarator)
     return list;
 }
 
+/* _Noreturn, noreturn, [[noreturn]] and __declspec(noreturn) */
+static bool _says_noreturn(Parser *ps, TSNode part)
+{
+    if (_is(part, "type_qualifier"))
+        return _text_is(ps, part, "_Noreturn") || _text_is(ps, part, "noreturn");
+    if (_is(part, "ms_declspec_modifier")) return _text_is(ps, ts_node_named_child(part, 0), "noreturn");
+    if (!_is(part, "attribute_declaration")) return false;
+    for (uint32_t i = 0; i < ts_node_named_child_count(part); i++)
+        if (_text_is(ps, _field(ts_node_named_child(part, i), "name"), "noreturn")) return true;
+    return false;
+}
+
 /* MARK_* kinds said by one part of a declaration before its declarator. The
  * mark of a blanked annotation is at the start of the part that follows it. */
 static unsigned _specifier_kinds(Parser *ps, TSNode part)
@@ -539,6 +605,7 @@ static unsigned _specifier_kinds(Parser *ps, TSNode part)
     unsigned kinds = source_marks_between(&ps->marks, start, start);
     if (_is(part, "type_qualifier") && _text_is(ps, part, "volatile")) kinds |= MARK_VOLATILE;
     if (_is(part, "storage_class_specifier") && _text_is(ps, part, "static")) kinds |= MARK_STATIC;
+    if (_says_noreturn(ps, part)) kinds |= MARK_NORETURN;
     if (_is(part, "sized_type_specifier"))      /* unsigned volatile int */
         for (uint32_t i = 0; i < ts_node_child_count(part); i++)
             kinds |= _specifier_kinds(ps, ts_node_child(part, i));
@@ -573,35 +640,57 @@ static bool _is_volatile(Parser *ps, TSNode declarator, unsigned specifiers)
                                 ts_node_start_byte(inner)) & MARK_VOLATILE;
 }
 
-static void _add_isr_name(Parser *ps, Name name)
+static void _add_prototype(Parser *ps, Name name, unsigned kinds)
 {
-    if (!name.text) return;
-    if (ps->isr_names_count == ps->isr_names_capacity) {
-        size_t capacity = ps->isr_names_capacity ? ps->isr_names_capacity * 2 : 8;
-        Name *grown = (Name *)realloc(ps->isr_names, capacity * sizeof(Name));
+    if (!name.text || !kinds) return;
+    if (ps->prototypes_count == ps->prototypes_capacity) {
+        size_t capacity = ps->prototypes_capacity ? ps->prototypes_capacity * 2 : 8;
+        Prototype *grown = (Prototype *)realloc(ps->prototypes, capacity * sizeof(Prototype));
         if (!grown) return;
-        ps->isr_names = grown;
-        ps->isr_names_capacity = capacity;
+        ps->prototypes = grown;
+        ps->prototypes_capacity = capacity;
     }
-    ps->isr_names[ps->isr_names_count++] = name;
+    ps->prototypes[ps->prototypes_count++] = (Prototype){ name, kinds };
 }
 
-static int _compare_isr_names(const void *a, const void *b)
+static int _compare_prototypes(const void *a, const void *b)
 {
-    return _compare_names(*(const Name *)a, *(const Name *)b);
+    return _compare_names(((const Prototype *)a)->name, ((const Prototype *)b)->name);
 }
 
-/* An attribute on the prototype holds for the definition too. */
-static void _apply_isr_prototypes(Parser *ps, CioptNode *program)
+/* Sort the prototypes and combine those of the same function. */
+static void _merge_prototypes(Parser *ps)
 {
-    if (!program || ps->isr_names_count == 0) return;
-    qsort(ps->isr_names, ps->isr_names_count, sizeof(Name), _compare_isr_names);
+    Prototype *all = ps->prototypes;
+    size_t kept = 0;
+    qsort(all, ps->prototypes_count, sizeof(Prototype), _compare_prototypes);
+    for (size_t i = 0; i < ps->prototypes_count; i++) {
+        if (kept > 0 && _compare_prototypes(&all[kept - 1], &all[i]) == 0) all[kept - 1].kinds |= all[i].kinds;
+        else all[kept++] = all[i];
+    }
+    ps->prototypes_count = kept;
+}
+
+static void _set_function_kinds(CioptNode *function, unsigned kinds)
+{
+    if (kinds & MARK_STATIC) function->data.func_def.is_static = true;
+    if (kinds & MARK_ISR) function->data.func_def.is_isr = true;
+    if (kinds & MARK_NORETURN) function->data.func_def.is_noreturn = true;
+}
+
+/* What a prototype says holds for the definition too. */
+static void _apply_prototypes(Parser *ps, CioptNode *program)
+{
+    if (!program || ps->prototypes_count == 0) return;
+    _merge_prototypes(ps);
     for (size_t i = 0; i < program->data.block.stmts.count; i++) {
         CioptNode *node = program->data.block.stmts.nodes[i];
         if (node->type != CIOPT_NODE_FUNCTION_DEF) continue;
-        Name name = { node->data.func_def.name, (uint32_t)strlen(node->data.func_def.name) };
-        if (bsearch(&name, ps->isr_names, ps->isr_names_count, sizeof(Name), _compare_isr_names))
-            node->data.func_def.is_isr = true;
+        const char *name = node->data.func_def.name;
+        Prototype key = { { name, (uint32_t)strlen(name) }, 0 };
+        const Prototype *found = (const Prototype *)bsearch(&key, ps->prototypes, ps->prototypes_count,
+                                                            sizeof(Prototype), _compare_prototypes);
+        if (found) _set_function_kinds(node, found->kinds);
     }
 }
 
@@ -630,14 +719,21 @@ static CioptNode *_convert_function(Parser *ps, TSNode node)
     }
     func->data.func_def.params = _convert_params(ps, declarator);
     func->data.func_def.has_syntax_error = ts_node_has_error(node);
-    unsigned kinds = _function_kinds(ps, node);
-    func->data.func_def.is_static = kinds & MARK_STATIC;
-    func->data.func_def.is_isr = kinds & MARK_ISR;
+    _set_function_kinds(func, _function_kinds(ps, node));
     bool outer = ps->in_function;
     ps->in_function = true;
     func->data.func_def.body = _convert_field(ps, node, "body");
     ps->in_function = outer;
     return func;
+}
+
+/* Called at the `,` or `;` after a prototype, the last of the declarations. */
+static void _finish_prototype(Parser *ps, TSNode declarator, CioptNodeList *declarations, unsigned kinds)
+{
+    _add_prototype(ps, _name(ps, _declared_node(declarator)), kinds);
+    CioptNode *last = declarations->count ? declarations->nodes[declarations->count - 1] : NULL;
+    if (last && last->type == CIOPT_NODE_FUNCTION_DECL)
+        last->data.func_decl.is_noreturn = kinds & MARK_NORETURN;
 }
 
 /* `int i = 0, *p, a[4];` gives one VARIABLE_DECL per name, grouped in a COMMA
@@ -655,9 +751,9 @@ static CioptNode *_convert_declaration(Parser *ps, TSNode node)
             const char *field = ts_tree_cursor_current_field_name(&cursor);
             TSNode declarator = ts_tree_cursor_current_node(&cursor);
             if (in_specifiers) specifiers |= _specifier_kinds(ps, declarator);
-            if (!ts_node_is_null(prototype) &&
-                ((specifiers | _trailing_kinds(ps, prototype, declarator)) & MARK_ISR))
-                _add_isr_name(ps, _name(ps, _declared_node(prototype)));
+            if (!ts_node_is_null(prototype))
+                _finish_prototype(ps, prototype, &group->data.comma.exprs,
+                                  specifiers | _trailing_kinds(ps, prototype, declarator));
             prototype = (TSNode){ 0 };
             if (!field || strcmp(field, "declarator") != 0) continue;
             in_specifiers = false;
@@ -726,10 +822,13 @@ static CioptNode *_convert_case(Parser *ps, TSNode node)
     return result;
 }
 
-static CioptNode *_int_node(TSNode node, long long value)
+static CioptNode *_int_node(TSNode node, long long value, bool is_exact)
 {
     CioptNode *result = _new_node(CIOPT_NODE_INT_LITERAL, node);
-    if (result) result->data.int_literal.value = value;
+    if (result) {
+        result->data.int_literal.value = value;
+        result->data.int_literal.is_exact = is_exact;
+    }
     return result;
 }
 
@@ -744,7 +843,9 @@ static CioptNode *_convert_number(Parser *ps, TSNode node)
         result = _new_node(CIOPT_NODE_FLOAT_LITERAL, node);
         if (result) result->data.float_literal.value = strtod(text, NULL);
     } else {
-        result = _int_node(node, strtoll(text, NULL, 0));
+        long long value;
+        bool is_exact = _plain_number(text, &value);
+        result = _int_node(node, strtoll(text, NULL, 0), is_exact);
     }
     free(text);
     return result;
@@ -753,7 +854,13 @@ static CioptNode *_convert_number(Parser *ps, TSNode node)
 static CioptNode *_convert_identifier(Parser *ps, TSNode node)
 {
     const Binding *constant = _find_constant(ps, node);
-    if (constant) return _int_node(node, constant->value);
+    if (constant) {
+        /* The estimate looks at values anywhere but in arguments. Elsewhere an
+         * enumerator keeps the stand-in, so that `if (OFF)` is not dead code. */
+        bool exact = constant->is_exact && ps->is_argument;
+        long long value = exact ? constant->exact_value : constant->value;
+        return _int_node(node, value, constant->is_exact && value == constant->exact_value);
+    }
     char *name = _text(ps, node);
     if (!name) return NULL;
     CioptNode *result = _new_node(CIOPT_NODE_IDENTIFIER, node);
@@ -773,6 +880,7 @@ static CioptNode *_convert_call(Parser *ps, TSNode node)
     if (!_is(function, "identifier") && !ts_node_is_null(function))
         call->data.call.callee = _convert(ps, function);
     TSNode args = _field(node, "arguments");
+    ps->is_argument = true;     /* _convert restores it */
     if (!ts_node_is_null(args)) _append_children(ps, &call->data.call.args, args, 0);
     return call;
 }
@@ -864,8 +972,8 @@ static CioptNode *_convert_kind(Parser *ps, TSNode node)
     /* Expressions */
     if (_is(node, "identifier")) return _convert_identifier(ps, node);
     if (_is(node, "number_literal")) return _convert_number(ps, node);
-    if (_is(node, "true")) return _int_node(node, 1);
-    if (_is(node, "false")) return _int_node(node, 0);
+    if (_is(node, "true")) return _int_node(node, 1, true);
+    if (_is(node, "false")) return _int_node(node, 0, true);
     if (_is(node, "null")) {
         if ((r = _new_node(CIOPT_NODE_IDENTIFIER, node)))
             r->data.identifier.name = strdup("NULL");
@@ -948,9 +1056,13 @@ static CioptNode *_convert(Parser *ps, TSNode node)
             ps->info.too_deep_line = (int)ts_node_start_point(node).row + 1;
         return NULL;
     }
+    bool was_argument = ps->is_argument;
+    if (!_is(node, "identifier") && !_is(node, "parenthesized_expression") && !_is(node, "cast_expression"))
+        ps->is_argument = false;
     ps->depth++;
     CioptNode *result = _convert_kind(ps, node);
     ps->depth--;
+    ps->is_argument = was_argument;
     return result;
 }
 
@@ -997,12 +1109,13 @@ CioptNode *ts_parse_c_buffer(const char *source, size_t length, TsParseInfo *inf
         _prepare_bindings(&ps);
 
         program = _convert_group(&ps, root, CIOPT_NODE_PROGRAM);
-        _apply_isr_prototypes(&ps, program);
+        _apply_prototypes(&ps, program);
+        if (program) collect_macros(cleaned, length, program);
         if (info) *info = ps.info;
         ts_tree_delete(tree);
     }
     free(ps.bindings);
-    free(ps.isr_names);
+    free(ps.prototypes);
     source_marks_free(&ps.marks);
     ts_parser_delete(parser);
     free(cleaned);

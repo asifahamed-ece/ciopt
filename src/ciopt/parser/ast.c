@@ -200,6 +200,28 @@ void ciopt_node_visit_children(const CioptNode *node, CioptVisitor visit, void *
         if (list->nodes[i]) visit(list->nodes[i], ctx);
 }
 
+const CioptMacro *ciopt_find_macro(const CioptNode *program, const char *name)
+{
+    if (!program || program->type != CIOPT_NODE_PROGRAM || !name) return NULL;
+    const CioptMacro *macros = program->data.program.macros;
+    size_t low = 0, high = program->data.program.macros_count;
+    while (low < high) {        /* find the first macro after that name */
+        size_t middle = low + (high - low) / 2;
+        if (strcmp(macros[middle].name, name) <= 0) low = middle + 1;
+        else high = middle;
+    }
+    return low > 0 && strcmp(macros[low - 1].name, name) == 0 ? &macros[low - 1] : NULL;
+}
+
+static void _free_macros(CioptNode *program)
+{
+    for (size_t i = 0; i < program->data.program.macros_count; i++) {
+        free(program->data.program.macros[i].name);
+        free(program->data.program.macros[i].body);
+    }
+    free(program->data.program.macros);
+}
+
 static void _free_visitor(CioptNode *child, void *ctx)
 {
     (void)ctx;
@@ -212,6 +234,7 @@ void ciopt_node_free(CioptNode *node)
     ciopt_node_visit_children(node, _free_visitor, NULL);
     CioptNodeList *list = _child_list(node);
     if (list) free(list->nodes);
+    if (node->type == CIOPT_NODE_PROGRAM) _free_macros(node);
     _free_string_fields(node);
     free(node);
 }

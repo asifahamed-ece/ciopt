@@ -1,5 +1,5 @@
 #include "source_cleaner.h"
-#include <ctype.h>
+#include "source_tokens.h"
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +23,7 @@ static const struct Annotation {
     { "__WEAK", 0, false }, { "__weak", 0, false }, { "__PACKED", 0, false },
     { "__packed", 0, false }, { "__RAM_FUNC", 0, false }, { "__ramfunc", 0, true },
     { "FASTRUN", 0, true },
+    { "__NO_RETURN", MARK_NORETURN, true },
     /* ESP */
     { "IRAM_ATTR", 0, false }, { "DRAM_ATTR", 0, false }, { "ICACHE_RAM_ATTR", 0, false },
     { "EXT_RAM_ATTR", 0, true }, { "RTC_DATA_ATTR", 0, true }, { "RTC_IRAM_ATTR", 0, true },
@@ -34,11 +35,6 @@ static const struct Annotation {
     { "__force", 0, false }, { "__always_inline", 0, false }, { "__must_check", 0, false },
     { "__cold", 0, false }, { "__percpu", 0, false },
 };
-
-static bool _is_word_char(char c)
-{
-    return isalnum((unsigned char)c) || c == '_';
-}
 
 /* Overwrite from start up to end, keeping the line structure. */
 static void _blank(char *source, size_t start, size_t end)
@@ -60,7 +56,7 @@ static const char *_directive(const char *line, size_t len, char word[16], size_
     if (i == len || line[i] != '#') return NULL;
     i++;
     while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
-    while (i < len && _is_word_char(line[i]) && n < 15) word[n++] = line[i++];
+    while (i < len && source_is_word_char(line[i]) && n < 15) word[n++] = line[i++];
     word[n] = '\0';
     while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
     *rest_len = len - i;
@@ -102,20 +98,12 @@ static void _blank_cplusplus(char *source, size_t length)
 }
 
 /* =========================================================================
- * Tokens
+ * Annotations
  * ========================================================================= */
 
-/* Token kinds; any other punctuation is its own character */
-enum { TOKEN_END = 0, TOKEN_WORD = 'w', TOKEN_QUOTED = '"', TOKEN_DIRECTIVE = '#' };
-
 typedef struct {
-    int kind;
-    size_t start, end;
-} Token;
-
-typedef struct {
-    char *source;
-    size_t length;
+    SourceText text;
+    char *writable;         /* the same text */
     size_t position;        /* where the next token is looked for */
     unsigned pending;       /* marks for the next token */
     Token last, before;     /* the last two tokens that were not blanked */
@@ -125,96 +113,15 @@ typedef struct {
     bool after_params;      /* only annotations since those parameters */
 } Scanner;
 
-/* Length of a backslash and the line end after it, or 0. */
-static size_t _line_splice(const Scanner *s, size_t i)
+static Token _token_at(const Scanner *s, size_t position)
 {
-    if (i + 1 >= s->length || s->source[i] != '\\') return 0;
-    if (s->source[i + 1] == '\n') return 2;
-    return i + 2 < s->length && s->source[i + 1] == '\r' && s->source[i + 2] == '\n' ? 3 : 0;
-}
-
-/* End of the block or line comment starting at i, or i if there is none. A
- * line comment ends before its newline. */
-static size_t _skip_comment(const Scanner *s, size_t i)
-{
-    if (i + 1 >= s->length || s->source[i] != '/') return i;
-    if (s->source[i + 1] == '*') {
-        for (i += 2; i + 1 < s->length; i++)
-            if (s->source[i] == '*' && s->source[i + 1] == '/') return i + 2;
-        return s->length;
-    }
-    if (s->source[i + 1] != '/') return i;
-    while (i < s->length && s->source[i] != '\n') {
-        size_t splice = _line_splice(s, i);
-        i += splice ? splice : 1;
-    }
-    return i;
-}
-
-/* End of the string or character starting at i. Without a closing quote it
- * ends with the line, like the apostrophe in a skipped `don't`. */
-static size_t _skip_quoted(const Scanner *s, size_t i)
-{
-    char quote = s->source[i++];
-    while (i < s->length && s->source[i] != '\n') {
-        size_t splice = _line_splice(s, i);
-        if (splice) i += splice;
-        else if (s->source[i] == '\\' && i + 1 < s->length) i += 2;
-        else if (s->source[i++] == quote) break;
-    }
-    return i;
-}
-
-static size_t _skip_directive(const Scanner *s, size_t i)
-{
-    while (i < s->length && s->source[i] != '\n') {
-        size_t next = _line_splice(s, i);
-        if (next) i += next;
-        else if ((next = _skip_comment(s, i)) != i) i = next;
-        else if (s->source[i] == '"' || s->source[i] == '\'') i = _skip_quoted(s, i);
-        else i++;
-    }
-    return i;
-}
-
-static size_t _skip_word(const Scanner *s, size_t i)
-{
-    bool number = isdigit((unsigned char)s->source[i]);
-    while (i < s->length && (_is_word_char(s->source[i]) ||
-                             (number && s->source[i] == '\'' && i + 1 < s->length &&
-                              _is_word_char(s->source[i + 1]))))
-        i++;
-    return i;
-}
-
-/* The first token at or after i. */
-static Token _token_at(const Scanner *s, size_t i)
-{
-    bool line_start = i == 0;
-    while (i < s->length) {
-        size_t next = _line_splice(s, i);
-        if (next) {
-            i += next;
-        } else if (isspace((unsigned char)s->source[i])) {
-            if (s->source[i++] == '\n') line_start = true;
-        } else if ((next = _skip_comment(s, i)) != i) {
-            i = next;
-        } else {
-            break;
-        }
-    }
-    if (i >= s->length) return (Token){ TOKEN_END, s->length, s->length };
-    char c = s->source[i];
-    if (_is_word_char(c)) return (Token){ TOKEN_WORD, i, _skip_word(s, i) };
-    if (c == '"' || c == '\'') return (Token){ TOKEN_QUOTED, i, _skip_quoted(s, i) };
-    if (c == '#' && line_start) return (Token){ TOKEN_DIRECTIVE, i, _skip_directive(s, i) };
-    return (Token){ c == '#' || c == '\0' ? '?' : c, i, i + 1 };
+    return source_token_at(&s->text, position);
 }
 
 static bool _token_is(const Scanner *s, Token token, const char *word)
 {
     size_t len = token.end - token.start;
-    return token.kind == TOKEN_WORD && strncmp(word, s->source + token.start, len) == 0 &&
+    return token.kind == TOKEN_WORD && strncmp(word, s->text.source + token.start, len) == 0 &&
            word[len] == '\0';
 }
 
@@ -224,10 +131,6 @@ static bool _token_in(const Scanner *s, Token token, const char *const *words, s
         if (_token_is(s, token, words[i])) return true;
     return false;
 }
-
-/* =========================================================================
- * Annotations
- * ========================================================================= */
 
 /* The parenthesis that closes open, or a TOKEN_END token. */
 static Token _closing_paren(const Scanner *s, Token open)
@@ -240,7 +143,7 @@ static Token _closing_paren(const Scanner *s, Token open)
         else if (token.kind == ')' && --depth == 0) return token;
         else if (token.kind == TOKEN_END || token.kind == TOKEN_DIRECTIVE) break;
     }
-    return (Token){ TOKEN_END, s->length, s->length };
+    return (Token){ TOKEN_END, s->text.length, s->text.length };
 }
 
 static const struct Annotation *_find_annotation(const Scanner *s, Token word)
@@ -361,7 +264,7 @@ static bool _take_interrupt_keyword(Scanner *s, Token word)
         end = close.end;
     }
     if (!_function_header_at(s, end) && !_header_ends_at(s, end)) return false;
-    _blank(s->source, word.start, end);
+    _blank(s->writable, word.start, end);
     s->position = end;
     s->pending |= MARK_ISR;
     return true;
@@ -385,39 +288,42 @@ static bool _take_isr_macro(Scanner *s, Token word)
     if (close.kind == TOKEN_END) return false;
     Token body = _token_after_annotations(s, close.end);
     if (body.kind != '{') return false;
-    _blank(s->source, options.start, close.start);
-    _blank(s->source, close.end, body.start);
+    _blank(s->writable, options.start, close.start);
+    _blank(s->writable, close.end, body.start);
     s->position = body.start;
     s->pending |= MARK_ISR;
     return true;
 }
 
-/* `__attribute__((interrupt))`. The parser understands it, so it stays. */
+/* `__attribute__((interrupt))` and `((noreturn))`. The parser understands them,
+ * so they stay. */
 static bool _take_attribute(Scanner *s, Token word)
 {
-    static const char *const names[] = {
+    static const char *const interrupt[] = {
         "interrupt", "__interrupt__", "isr", "__isr__", "signal", "__signal__",
     };
+    static const char *const noreturn[] = { "noreturn", "__noreturn__" };
     if (!_token_is(s, word, "__attribute__") && !_token_is(s, word, "__attribute")) return false;
     Token token = _token_at(s, word.end);
     if (token.kind != '(') return false;
     Token close = _closing_paren(s, token);
     if (close.kind == TOKEN_END) return false;
+    unsigned kinds = 0;
     int depth = 1;
     while (token.start < close.start) {
         int before = token.kind;
         token = _token_at(s, token.end);
         if (token.kind == '(') depth++;
         else if (token.kind == ')') depth--;
-        else if (depth == 2 && (before == '(' || before == ',') &&
-                 _token_in(s, token, names, sizeof(names) / sizeof(names[0]))) {
-            s->position = close.end;
-            s->last = close;
-            s->pending |= MARK_ISR;
-            return true;
-        }
+        if (depth != 2 || (before != '(' && before != ',')) continue;
+        if (_token_in(s, token, interrupt, sizeof(interrupt) / sizeof(interrupt[0]))) kinds |= MARK_ISR;
+        if (_token_in(s, token, noreturn, 2)) kinds |= MARK_NORETURN;
     }
-    return false;
+    if (!kinds) return false;
+    s->position = close.end;
+    s->last = close;
+    s->pending |= kinds;
+    return true;
 }
 
 /* Whether an ambiguous name stands where only an annotation can. */
@@ -447,7 +353,7 @@ static bool _take_annotation(Scanner *s, Token word)
 {
     const struct Annotation *annotation = _find_annotation(s, word);
     if (!annotation || (annotation->ambiguous && !_is_annotation(s, word))) return false;
-    _blank(s->source, word.start, word.end);
+    _blank(s->writable, word.start, word.end);
     s->position = word.end;
     s->pending |= annotation->kinds;
     return true;
@@ -496,7 +402,7 @@ static void _add_mark(SourceMarks *marks, size_t position, unsigned kinds)
 
 static void _clean_annotations(char *source, size_t length, SourceMarks *marks)
 {
-    Scanner s = { .source = source, .length = length };
+    Scanner s = { .text = { source, length }, .writable = source };
     for (;;) {
         Token token = _token_at(&s, s.position);
         if (token.kind == TOKEN_END) return;
