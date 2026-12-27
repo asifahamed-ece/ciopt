@@ -71,6 +71,9 @@ void analysis_report_free(AnalysisReport *ar)
     for (size_t i = 0; i < ar->files_count; i++)
         file_report_free(ar->files[i]);
     free(ar->files);
+    for (size_t i = 0; i < ar->unparsed_paths_count; i++)
+        free(ar->unparsed_paths[i]);
+    free(ar->unparsed_paths);
     free(ar->timestamp);
     free(ar->ciopt_version);
     free(ar);
@@ -106,15 +109,27 @@ int analysis_report_add_file(AnalysisReport *ar, FileReport *fr)
     return 0;
 }
 
+static int _append_text(char ***list, size_t *count, const char *text)
+{
+    char **grown = (char **)realloc(*list, (*count + 1) * sizeof(char *));
+    if (!grown) return -1;
+    *list = grown;
+    grown[*count] = strdup(text);
+    if (!grown[*count]) return -1;
+    (*count)++;
+    return 0;
+}
+
 int file_report_add_error(FileReport *fr, const char *error)
 {
     if (!fr || !error) return -1;
-    char **new_e = (char **)realloc(fr->parse_errors,
-        (fr->parse_errors_count + 1) * sizeof(char *));
-    if (!new_e) return -1;
-    fr->parse_errors = new_e;
-    fr->parse_errors[fr->parse_errors_count++] = strdup(error);
-    return 0;
+    return _append_text(&fr->parse_errors, &fr->parse_errors_count, error);
+}
+
+int analysis_report_add_unparsed(AnalysisReport *ar, const char *path)
+{
+    if (!ar || !path) return -1;
+    return _append_text(&ar->unparsed_paths, &ar->unparsed_paths_count, path);
 }
 
 Severity determine_severity(FunctionReport *func, AnalysisConfig *config)
@@ -175,6 +190,7 @@ ComplexityClass analysis_worst_complexity(AnalysisReport *ar)
     }
     return worst;
 }
+
 int analysis_total_issues(AnalysisReport *ar)
 {
     if (!ar) return 0;

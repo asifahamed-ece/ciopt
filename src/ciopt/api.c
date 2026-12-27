@@ -7,6 +7,9 @@
 #include "analyzer/embedded_rules.h"
 #include "analyzer/suppression.h"
 #include "analyzer/data_structure_analyzer.h"
+#include "utils/file_path.h"
+#include "utils/hashmap.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -131,71 +134,140 @@ static double _now_ms(void)
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
-static void _add_source(AnalysisReport *report, SourceFile *sf, AnalysisConfig *config)
+/* One analysis of any number of paths */
+typedef struct {
+    AnalysisConfig *config;
+    AnalysisConfig *owned;      /* default settings, if the caller gave none */
+    AnalysisReport *report;
+    HashMap *seen;              /* file id -> FileReport */
+    double start;
+} Run;
+
+/* What was found under one path, files already seen included */
+typedef struct {
+    size_t files;
+    size_t functions;
+    size_t parse_errors;
+} Found;
+
+/* Frees everything but the report */
+static AnalysisReport *_end_run(Run *run, bool ok)
 {
-    FileReport *fr = _analyze_file(sf, config);
-    if (fr && analysis_report_add_file(report, fr) != 0)
-        file_report_free(fr);
+    if (ok) {
+        run->report->analysis_duration_ms = _now_ms() - run->start;
+    } else {
+        analysis_report_free(run->report);
+        run->report = NULL;
+    }
+    hashmap_free(run->seen, NULL);
+    config_free(run->owned);
+    return run->report;
+}
+
+static bool _start_run(Run *run, AnalysisConfig *config)
+{
+    run->start = _now_ms();
+    run->owned = config ? NULL : config_create_default();
+    run->config = config ? config : run->owned;
+    run->report = analysis_report_create();
+    run->seen = hashmap_create(0);
+    if (run->config && run->report && run->seen) return true;
+    _end_run(run, false);
+    return false;
+}
+
+/* Returns false when out of memory */
+static bool _add_source(Run *run, SourceFile *sf, Found *found)
+{
+    char id[FILE_ID_SIZE];
+    bool has_id = path_file_id(sf->path, id);
+    FileReport *fr = has_id ? (FileReport *)hashmap_get(run->seen, id) : NULL;
+    if (!fr) {
+        fr = _analyze_file(sf, run->config);
+        if (!fr || analysis_report_add_file(run->report, fr) != 0) {
+            file_report_free(fr);
+            return false;
+        }
+        if (has_id && hashmap_put(run->seen, id, fr) != 0) return false;
+    }
+    found->files++;
+    found->functions += fr->functions_count;
+    found->parse_errors += fr->parse_errors_count;
+    return true;
+}
+
+static bool _add_directory(Run *run, const char *path, Found *found)
+{
+    const AnalysisConfig *config = run->config;
+    SourceFile **files = source_scan_directory(path,
+        (const char *const *)config->file_extensions, config->file_extensions_count,
+        (const char *const *)config->exclude_dirs, config->exclude_dirs_count);
+    if (!files) return false;
+    bool ok = true;
+    for (size_t i = 0; ok && files[i]; i++) ok = _add_source(run, files[i], found);
+    source_scan_free(files);
+    return ok;
+}
+
+/* Returns false with errno set if the path cannot be read */
+static bool _add_path(Run *run, const char *path, Found *found)
+{
+    errno = 0;
+    SourceFile *sf = source_load(path);
+    bool ok;
+    if (sf) {
+        ok = _add_source(run, sf, found);
+        source_free(sf);
+    } else {
+        /* Not a readable file: try it as a directory */
+        int file_error = errno;
+        ok = _add_directory(run, path, found);
+        if (!ok && errno == ENOTDIR) errno = file_error;
+    }
+    if (ok && found->parse_errors > 0 && found->functions == 0)
+        ok = analysis_report_add_unparsed(run->report, path) == 0;
+    return ok;
 }
 
 AnalysisReport *ciopt_analyze(const char *path, AnalysisConfig *config)
 {
-    if (!path) return NULL;
+    Run run;
+    Found found = { 0, 0, 0 };
+    if (!path || !_start_run(&run, config)) return NULL;
+    return _end_run(&run, _add_path(&run, path, &found));
+}
 
-    AnalysisConfig *owned = config ? NULL : config_create_default();
-    if (!config) config = owned;
-    AnalysisReport *report = config ? analysis_report_create() : NULL;
-    if (!report) {
-        config_free(owned);
-        return NULL;
+AnalysisReport *ciopt_analyze_paths(const char *const *paths, size_t count, AnalysisConfig *config,
+                                    char *error, size_t error_size)
+{
+    Run run;
+    if (error && error_size > 0) error[0] = '\0';
+    if (!paths || !_start_run(&run, config)) return NULL;
+
+    for (size_t i = 0; i < count; i++) {
+        Found found = { 0, 0, 0 };
+        bool ok = _add_path(&run, paths[i], &found);
+        if (ok && found.files > 0) continue;
+        if (error && ok)
+            snprintf(error, error_size, "No .c or .h files found in '%s'", paths[i]);
+        else if (error)
+            snprintf(error, error_size, "Cannot read '%s'%s%s", paths[i],
+                     errno ? ": " : "", errno ? strerror(errno) : "");
+        return _end_run(&run, false);
     }
-
-    double start = _now_ms();
-    SourceFile *sf = source_load(path);
-    if (sf) {
-        _add_source(report, sf, config);
-        source_free(sf);
-    } else {
-        /* Not a readable file: try it as a directory */
-        SourceFile **files = source_scan_directory(path,
-            (const char *const *)config->file_extensions,
-            config->file_extensions_count,
-            (const char *const *)config->exclude_dirs,
-            config->exclude_dirs_count);
-        if (!files) {
-            analysis_report_free(report);
-            config_free(owned);
-            return NULL;
-        }
-        for (size_t i = 0; files[i] != NULL; i++)
-            _add_source(report, files[i], config);
-        source_scan_free(files);
-    }
-
-    report->analysis_duration_ms = _now_ms() - start;
-    config_free(owned);
-    return report;
+    return _end_run(&run, true);
 }
 
 AnalysisReport *ciopt_analyze_source(const char *source, const char *filename,
                                       AnalysisConfig *config)
 {
-    if (!source) return NULL;
+    Run run;
+    if (!source || !_start_run(&run, config)) return NULL;
 
-    AnalysisConfig *owned = config ? NULL : config_create_default();
-    if (!config) config = owned;
-    AnalysisReport *report = config ? analysis_report_create() : NULL;
-    SourceFile *sf = report ? source_from_string(source, filename) : NULL;
-    if (!sf) {
-        analysis_report_free(report);
-        config_free(owned);
-        return NULL;
-    }
-
-    double start = _now_ms();
-    _add_source(report, sf, config);
+    SourceFile *sf = source_from_string(source, filename);
+    FileReport *fr = sf ? _analyze_file(sf, run.config) : NULL;
+    bool ok = fr && analysis_report_add_file(run.report, fr) == 0;
+    if (!ok) file_report_free(fr);
     source_free(sf);
-    report->analysis_duration_ms = _now_ms() - start;
-    config_free(owned);
-    return report;
+    return _end_run(&run, ok);
 }

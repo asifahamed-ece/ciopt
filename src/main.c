@@ -7,8 +7,6 @@
 
 #ifdef _WIN32
 #include <windows.h>
-#else
-#include <sys/stat.h>
 #endif
 
 #include "ciopt/api.h"
@@ -17,6 +15,7 @@
 #include "ciopt/reporting/html_reporter.h"
 #include "ciopt/reporting/json_reporter.h"
 #include "ciopt/reporting/report.h"
+#include "ciopt/utils/file_path.h"
 
 /* Exit codes, as documented in the README. */
 enum {
@@ -27,12 +26,26 @@ enum {
 
 #define DEFAULT_CONFIG_FILE ".ciopt.conf"
 
+/* The report formats: name of the option, name in messages, and how to save it.
+ * The terminal report reports its own errors. */
+static const struct {
+    const char *option;
+    const char *title;
+    ReportFormat format;
+    const char *(*save)(AnalysisReport *report, const char *path);
+    char *(*render)(AnalysisReport *report);
+} FORMATS[] = {
+    { "terminal", "Terminal", FORMAT_TERMINAL, NULL, NULL },
+    { "html", "HTML", FORMAT_HTML, save_html_report, NULL },
+    { "json", "JSON", FORMAT_JSON, save_json_report, render_json },
+};
+
 static void print_usage(FILE *out, const char *prog)
 {
     fprintf(out, "CiOpt - C Code Complexity Analysis Engine v%s\n", CIOPT_VERSION);
     fprintf(out, "Developed by Asif Ahamed\n\n");
     fprintf(out, "Usage:\n");
-    fprintf(out, "  %s analyze [options] <path>\n", prog);
+    fprintf(out, "  %s analyze [options] <path>...\n", prog);
     fprintf(out, "  %s version\n", prog);
     fprintf(out, "  %s --help\n\n", prog);
     fprintf(out, "Options:\n");
@@ -57,7 +70,8 @@ static void print_version(void)
 }
 
 typedef struct {
-    const char *path;
+    const char **paths;         /* points into argv */
+    size_t paths_count;
     const char *output_path;
     const char *config_path;
     ReportFormat format;
@@ -67,60 +81,70 @@ typedef struct {
     bool help;
 } Options;
 
-/* Parse the arguments after "analyze". Returns false after reporting an error. */
+static bool read_format(const char *value, ReportFormat *format)
+{
+    for (size_t i = 0; i < sizeof(FORMATS) / sizeof(FORMATS[0]); i++) {
+        if (strcmp(value, FORMATS[i].option) != 0) continue;
+        *format = FORMATS[i].format;
+        return true;
+    }
+    fprintf(stderr, "Error: Unknown format '%s'\n", value);
+    return false;
+}
+
+static bool is_option(const char *arg, const char *name, const char *short_name)
+{
+    return strcmp(arg, name) == 0 || (short_name && strcmp(arg, short_name) == 0);
+}
+
+/* Read an option that takes a value. Returns false after reporting an error. */
+static bool read_value(Options *opts, const char *arg, const char *value)
+{
+    const char **text = is_option(arg, "--output", "-o") ? &opts->output_path :
+                        is_option(arg, "--config", NULL) ? &opts->config_path : NULL;
+    bool is_format = is_option(arg, "--format", "-f");
+    if (!text && !is_format && !is_option(arg, "--threshold", NULL)) {
+        fprintf(stderr, "Error: Unknown option '%s'\n", arg);
+        return false;
+    }
+    if (!value) {
+        fprintf(stderr, "Error: Option '%s' needs a value\n", arg);
+        return false;
+    }
+    if (is_format) return read_format(value, &opts->format);
+    if (text) {
+        *text = value;
+        return true;
+    }
+    opts->has_threshold = true;
+    if (complexity_class_parse(value, &opts->threshold)) return true;
+    fprintf(stderr, "Error: Unknown threshold '%s'\n", value);
+    return false;
+}
+
+/* Parse the arguments after "analyze". Paths are moved to the front of argv.
+ * Returns false after reporting an error. */
 static bool parse_options(int argc, char *argv[], Options *opts)
 {
     bool options_ended = false;
+    opts->paths = (const char **)argv;
     for (int i = 0; i < argc; i++) {
         const char *arg = argv[i];
         if (options_ended || arg[0] != '-') {
-            if (opts->path) {
-                fprintf(stderr, "Error: Only one path is supported, got '%s' and '%s'\n",
-                        opts->path, arg);
-                return false;
-            }
-            opts->path = arg;
-            continue;
-        }
-        if (strcmp(arg, "--") == 0) { options_ended = true; continue; }
-        if (strcmp(arg, "--verbose") == 0 || strcmp(arg, "-v") == 0) { opts->verbose = true; continue; }
-        if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0) { opts->help = true; return true; }
-
-        bool is_format = strcmp(arg, "--format") == 0 || strcmp(arg, "-f") == 0;
-        bool is_output = strcmp(arg, "--output") == 0 || strcmp(arg, "-o") == 0;
-        bool is_threshold = strcmp(arg, "--threshold") == 0;
-        bool is_config = strcmp(arg, "--config") == 0;
-        if (!is_format && !is_output && !is_threshold && !is_config) {
-            fprintf(stderr, "Error: Unknown option '%s'\n", arg);
-            return false;
-        }
-        if (i + 1 >= argc) {
-            fprintf(stderr, "Error: Option '%s' needs a value\n", arg);
-            return false;
-        }
-        const char *value = argv[++i];
-        if (is_output) {
-            opts->output_path = value;
-        } else if (is_config) {
-            opts->config_path = value;
-        } else if (is_threshold) {
-            if (!complexity_class_parse(value, &opts->threshold)) {
-                fprintf(stderr, "Error: Unknown threshold '%s'\n", value);
-                return false;
-            }
-            opts->has_threshold = true;
-        } else if (strcmp(value, "terminal") == 0) {
-            opts->format = FORMAT_TERMINAL;
-        } else if (strcmp(value, "html") == 0) {
-            opts->format = FORMAT_HTML;
-        } else if (strcmp(value, "json") == 0) {
-            opts->format = FORMAT_JSON;
+            opts->paths[opts->paths_count++] = arg;
+        } else if (strcmp(arg, "--") == 0) {
+            options_ended = true;
+        } else if (is_option(arg, "--verbose", "-v")) {
+            opts->verbose = true;
+        } else if (is_option(arg, "--help", "-h")) {
+            opts->help = true;
+            return true;
         } else {
-            fprintf(stderr, "Error: Unknown format '%s'\n", value);
-            return false;
+            if (!read_value(opts, arg, i + 1 < argc ? argv[i + 1] : NULL)) return false;
+            i++;
         }
     }
-    if (!opts->path) {
+    if (opts->paths_count == 0) {
         fprintf(stderr, "Error: Missing path argument\n");
         return false;
     }
@@ -130,51 +154,35 @@ static bool parse_options(int argc, char *argv[], Options *opts)
 /* Refuse to overwrite the very files being analyzed. */
 static bool output_is_an_input(const AnalysisReport *report, const char *output_path)
 {
-#ifdef _WIN32
     for (size_t f = 0; f < report->files_count; f++)
-        if (_stricmp(report->files[f]->filepath, output_path) == 0) return true;
-#else
-    struct stat out_info, in_info;
-    if (stat(output_path, &out_info) != 0) return false;
-    if (!S_ISREG(out_info.st_mode)) return false;
-    for (size_t f = 0; f < report->files_count; f++) {
-        if (stat(report->files[f]->filepath, &in_info) == 0 &&
-            in_info.st_dev == out_info.st_dev && in_info.st_ino == out_info.st_ino)
-            return true;
-    }
-#endif
+        if (path_same_file(report->files[f]->filepath, output_path)) return true;
     return false;
 }
 
 static bool write_report(AnalysisReport *report, const Options *opts)
 {
     const char *output_path = opts->output_path;
-    if (opts->format == FORMAT_HTML && !output_path)
-        output_path = "ciopt_report.html";
-
     if (output_path && output_is_an_input(report, output_path)) {
         fprintf(stderr, "Error: Refusing to overwrite analyzed file %s\n", output_path);
         return false;
     }
-
     if (opts->format == FORMAT_TERMINAL)
         return render_terminal(report, opts->verbose, output_path);
 
+    size_t i = 0;
+    while (FORMATS[i].format != opts->format) i++;
     if (output_path) {
-        bool html = opts->format == FORMAT_HTML;
-        const char *saved = html ? save_html_report(report, output_path)
-                                 : save_json_report(report, output_path);
-        if (!saved) {
+        if (!FORMATS[i].save(report, output_path)) {
             fprintf(stderr, "Error: Failed to write %s\n", output_path);
             return false;
         }
-        printf("%s report saved to: %s\n", html ? "HTML" : "JSON", saved);
+        printf("%s report saved to: %s\n", FORMATS[i].title, output_path);
         return true;
     }
 
-    char *json = render_json(report);
-    bool ok = json && puts(json) >= 0 && fflush(stdout) == 0;
-    free(json);
+    char *text = FORMATS[i].render(report);
+    bool ok = text && puts(text) >= 0 && fflush(stdout) == 0;
+    free(text);
     if (!ok) fprintf(stderr, "Error: Failed to write the report\n");
     return ok;
 }
@@ -194,6 +202,14 @@ static bool load_config(AnalysisConfig *config, const char *path)
     return false;
 }
 
+/* Returns false after naming the paths that could not be parsed */
+static bool all_parsed(const AnalysisReport *report)
+{
+    for (size_t i = 0; i < report->unparsed_paths_count; i++)
+        fprintf(stderr, "Error: '%s' could not be parsed as C\n", report->unparsed_paths[i]);
+    return report->unparsed_paths_count == 0;
+}
+
 static int analyze(const char *prog, int argc, char *argv[])
 {
     Options opts = { .format = FORMAT_TERMINAL };
@@ -205,6 +221,9 @@ static int analyze(const char *prog, int argc, char *argv[])
         print_usage(stdout, prog);
         return EXIT_CLEAN;
     }
+
+    if (opts.format == FORMAT_HTML && !opts.output_path)
+        opts.output_path = "ciopt_report.html";
 
     AnalysisConfig *config = config_create_default();
     if (!config) {
@@ -220,24 +239,14 @@ static int analyze(const char *prog, int argc, char *argv[])
     if (opts.has_threshold) config_set_threshold(config, opts.threshold);
 
     int status = EXIT_FAILED;
-    errno = 0;
-    AnalysisReport *report = ciopt_analyze(opts.path, config);
-    if (!report) {
-        fprintf(stderr, "Error: Cannot read '%s'%s%s\n", opts.path,
-                errno ? ": " : "", errno ? strerror(errno) : "");
-    } else if (report->files_count == 0) {
-        fprintf(stderr, "Error: No .c or .h files found in '%s'\n", opts.path);
-    } else if (write_report(report, &opts)) {
-        size_t parse_errors = 0;
-        for (size_t f = 0; f < report->files_count; f++)
-            parse_errors += report->files[f]->parse_errors_count;
-        if (parse_errors > 0 && analysis_total_functions(report) == 0) {
-            fprintf(stderr, "Error: '%s' could not be parsed as C\n", opts.path);
-        } else {
-            status = analysis_exceeds_threshold(report, config->complexity_warning_threshold)
-                ? EXIT_EXCEEDED : EXIT_CLEAN;
-        }
-    }
+    char error[4096];
+    AnalysisReport *report = ciopt_analyze_paths(opts.paths, opts.paths_count, config,
+                                                 error, sizeof(error));
+    if (!report)
+        fprintf(stderr, "Error: %s\n", error[0] ? error : "Out of memory");
+    else if (write_report(report, &opts) && all_parsed(report))
+        status = analysis_exceeds_threshold(report, config->complexity_warning_threshold)
+            ? EXIT_EXCEEDED : EXIT_CLEAN;
 
     analysis_report_free(report);
     config_free(config);

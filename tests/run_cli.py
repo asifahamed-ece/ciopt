@@ -49,7 +49,6 @@ with tempfile.TemporaryDirectory() as tmp:
         exits(0, quadratic, "--threshold", limit)
     exits(1)
     exits(1, os.path.join(tmp, "missing.c"))
-    exits(1, linear, quadratic)
     exits(1, linear, "--bogus")
     exits(1, linear, "--format")
     exits(1, linear, "--format", "xml")
@@ -93,6 +92,47 @@ with tempfile.TemporaryDirectory() as tmp:
             got = subprocess.run([EXE.encode(), b"analyze", raw, b"-f", b"json"], capture_output=True)
             json.loads(got.stdout.decode("utf-8"))
         check("no colour codes in a pipe", b"\x1b" not in run(linear).stdout)
+
+    # Several paths
+    def listed(*args, **kwargs):
+        got = run(*args, "-f", "json", **kwargs)
+        return [f["path"] for f in json.loads(got.stdout)["files"]] if got.stdout else got.stderr
+
+    tree, deep = os.path.join(tmp, "tree"), os.path.join("tree", "a", "deep", "a.h")
+    check("two files, in the given order", listed(quadratic, linear) == [quadratic, linear])
+    check("options between paths", exits(2, linear, "--threshold", "O(n)", quadratic).stdout.count(b"[File]") == 2)
+    check("paths after --", run(linear, "--", quadratic).stdout.count(b"[File]") == 2)
+    check("same file twice", listed("linear.c", os.path.join(".", "linear.c"), linear, cwd=tmp) == ["linear.c"])
+    check("a file and its directory", listed(deep, "tree", cwd=tmp) == [deep, os.path.join("tree", "b.c")])
+    check("a directory and its file", listed("tree", deep, "tree", cwd=tmp) == [deep, os.path.join("tree", "b.c")])
+    links = os.path.join(tmp, "links")
+    os.mkdir(links)
+    os.link(linear, os.path.join(links, "hard.c"))
+    if os.name == "posix":
+        os.symlink(linear, os.path.join(links, "soft.c"))
+        os.symlink(tree, os.path.join(tmp, "tree_link"))
+        check("linked directory", len(listed(tree, os.path.join(tmp, "tree_link"))) == 2)
+    check("links", listed(links, linear) == [os.path.join(links, "hard.c")])
+    for bad_path in (os.path.join(tmp, "missing.c"), os.path.join(tmp, "empty"), os.path.join(tmp, "bad only.c")):
+        if bad_path.endswith("only.c"):
+            write("bad only.c", "= = (\n")
+        for order in ((bad_path, quadratic), (quadratic, bad_path)):
+            got = exits(1, *order, "--threshold", "O(n)")
+            check("bad path is named", os.path.basename(bad_path).encode() in got.stderr, got.stderr)
+    write("mostly bad/a.c", "= = (\n")
+    write("mostly bad/b.c", LINEAR)
+    exits(0, os.path.join(tmp, "mostly bad"))
+    exits(1, os.path.join(tmp, "mostly bad"), os.path.join(tmp, "mostly bad", "a.c"))
+    if os.name == "posix" and os.geteuid() != 0:            # root can read everything
+        os.chmod(write("secret.c", LINEAR), 0)
+        got = exits(1, linear, os.path.join(tmp, "secret.c"))
+        check("forbidden file", b"secret.c': Permission denied" in got.stderr, got.stderr)
+        os.remove(os.path.join(tmp, "secret.c"))
+    exits(1, quadratic, linear, "-o", linear)
+    os.chdir(tmp)
+    exits(1, linear, "-o", os.path.join(".", "tree", "..", "linear.c"))
+    os.chdir(os.path.dirname(EXE))
+    check("inputs are left alone", open(linear).read() == LINEAR)
 
     # Code that used to crash the analyzer
     loops = "for(int i=0;i<n;i++)"

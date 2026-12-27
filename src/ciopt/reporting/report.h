@@ -46,6 +46,8 @@ typedef struct {
     char *timestamp;
     double analysis_duration_ms;
     char *ciopt_version;
+    char **unparsed_paths;          /* given paths where nothing could be parsed */
+    size_t unparsed_paths_count;
 } AnalysisReport;
 
 /* Create function report */
@@ -71,6 +73,9 @@ int file_report_add_function(FileReport *fr, FunctionReport *func);
 
 /* Add file report to analysis report */
 int analysis_report_add_file(AnalysisReport *ar, FileReport *fr);
+
+/* Note that a given path could not be parsed as C */
+int analysis_report_add_unparsed(AnalysisReport *ar, const char *path);
 
 /* Add parse error to file report */
 int file_report_add_error(FileReport *fr, const char *error);
