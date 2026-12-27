@@ -200,6 +200,8 @@ bool render_terminal(AnalysisReport *report, bool verbose, const char *output_pa
                     AntiPattern *ap = &func->patterns->anti_patterns[p];
                     _emit(out, color, "    " ANSI_RED "[!] Anti-Pattern: %s" ANSI_RESET " (L%d): %s\n",
                             ap->name, ap->lineno, ap->description);
+                    if (ap->call_path)
+                        _emit(out, color, "        Call path: %s\n", ap->call_path);
                     _emit(out, color, "        Suggestion: %s\n", ap->suggestion);
                 }
             }

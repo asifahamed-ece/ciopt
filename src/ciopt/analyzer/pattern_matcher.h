@@ -25,7 +25,8 @@ typedef enum {
     CATEGORY_ALGORITHM,
     CATEGORY_MEMORY,
     CATEGORY_COMPUTATION,
-    CATEGORY_SECURITY
+    CATEGORY_SECURITY,
+    CATEGORY_EMBEDDED
 } PatternCategory;
 
 typedef struct {
@@ -37,6 +38,7 @@ typedef struct {
     char *description;
     char *suggestion;
     char *estimated_impact;
+    char *call_path;        /* "handler -> helper -> call", or NULL */
 } AntiPattern;
 
 typedef struct {
@@ -60,6 +62,12 @@ int pattern_analysis_add(PatternAnalysis *pa, const char *name,
                           int lineno, int end_lineno,
                           const char *desc, const char *suggestion,
                           const char *impact);
+
+/* Add an interrupt or RTOS finding. call_path may be NULL. */
+int pattern_analysis_add_embedded(PatternAnalysis *pa, const char *name,
+                                  PatternSeverity sev, int lineno, int end_lineno,
+                                  const char *desc, const char *suggestion,
+                                  const char *call_path);
 
 /* Detect anti-patterns in a function AST node. */
 PatternAnalysis *detect_patterns(CioptNode *func_node);

@@ -97,6 +97,7 @@ AnalysisConfig *config_create_default(void)
     config->detect_anti_patterns = true;
     config->detect_data_structure_issues = true;
     config->detect_recursion_issues = true;
+    config->detect_embedded_issues = true;
     config->report_format = FORMAT_TERMINAL;
     config->output_path = NULL;
     config->include_source = true;
@@ -123,23 +124,22 @@ AnalysisConfig *config_create_default(void)
     return config;
 }
 
+static void _free_list(char **list, size_t count)
+{
+    for (size_t i = 0; list && i < count; i++) free(list[i]);
+    free(list);
+}
+
 void config_free(AnalysisConfig *config)
 {
     if (!config) return;
 
     free(config->output_path);
 
-    if (config->file_extensions) {
-        for (size_t i = 0; i < config->file_extensions_count; i++)
-            free(config->file_extensions[i]);
-        free(config->file_extensions);
-    }
-
-    if (config->exclude_dirs) {
-        for (size_t i = 0; i < config->exclude_dirs_count; i++)
-            free(config->exclude_dirs[i]);
-        free(config->exclude_dirs);
-    }
-
+    _free_list(config->file_extensions, config->file_extensions_count);
+    _free_list(config->exclude_dirs, config->exclude_dirs_count);
+    _free_list(config->isr_handlers, config->isr_handlers_count);
+    _free_list(config->isr_unsafe_calls, config->isr_unsafe_calls_count);
+    _free_list(config->disabled_rules, config->disabled_rules_count);
     free(config);
 }

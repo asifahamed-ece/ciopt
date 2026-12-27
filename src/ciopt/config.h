@@ -63,6 +63,7 @@ typedef struct {
     bool detect_anti_patterns;                      /* Enable anti-pattern detection */
     bool detect_data_structure_issues;              /* Enable data structure analysis */
     bool detect_recursion_issues;                   /* Enable recursion analysis */
+    bool detect_embedded_issues;                    /* Enable interrupt and RTOS checks */
     ReportFormat report_format;                     /* Output format */
     char *output_path;                              /* Output file path (optional) */
     bool include_source;                            /* Include source snippets in reports */
@@ -71,6 +72,12 @@ typedef struct {
     char **file_extensions;                         /* File extensions to analyze */
     size_t exclude_dirs_count;                      /* Number of excluded dirs */
     char **exclude_dirs;                            /* Directory names to exclude */
+    size_t isr_handlers_count;
+    char **isr_handlers;                            /* More interrupt handler names */
+    size_t isr_unsafe_calls_count;
+    char **isr_unsafe_calls;                        /* More calls forbidden in interrupts */
+    size_t disabled_rules_count;
+    char **disabled_rules;                          /* Rules that report nothing */
 } AnalysisConfig;
 
 /* Create default analysis configuration. Caller must free with config_free(). */

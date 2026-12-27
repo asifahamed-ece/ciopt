@@ -4,16 +4,19 @@
 #include "analyzer/complexity_estimator.h"
 #include "analyzer/pattern_matcher.h"
 #include "analyzer/dead_code_detector.h"
+#include "analyzer/embedded_rules.h"
+#include "analyzer/suppression.h"
 #include "analyzer/data_structure_analyzer.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
-/* Run the per-function detectors. Takes ownership of complexity. */
+/* Run the per-function detectors. Takes ownership of complexity. Severity is
+ * decided later, once the checks that need the whole file have run. */
 static FunctionReport *_analyze_function(CioptNode *func_node,
                                          ComplexityResult *complexity,
-                                         AnalysisConfig *config)
+                                         const AnalysisConfig *config)
 {
     FunctionReport *fr = function_report_create(
         func_node->data.func_def.name,
@@ -31,9 +34,37 @@ static FunctionReport *_analyze_function(CioptNode *func_node,
         fr->data_structure = detect_data_structure_issues(func_node);
     if (config->detect_dead_code)
         fr->dead_code = detect_dead_code(func_node);
-
-    fr->severity = determine_severity(fr, config);
     return fr;
+}
+
+/* functions[i] belongs to the i-th function of the file; entries may be NULL. */
+static void _finish_functions(FileReport *fr, CioptNode *ast, const SourceFile *sf,
+                              FunctionReport **functions, size_t count, AnalysisConfig *config)
+{
+    PatternAnalysis **patterns = (PatternAnalysis **)calloc(count + 1, sizeof(*patterns));
+    Suppressions *suppressions = suppressions_read(sf->content, sf->content_len);
+    bool ok = patterns && suppressions;
+
+    if (patterns && config->detect_embedded_issues) {
+        for (size_t i = 0; i < count; i++) {
+            if (!functions[i]) continue;
+            if (!functions[i]->patterns)
+                functions[i]->patterns = pattern_analysis_create(functions[i]->name);
+            patterns[i] = functions[i]->patterns;
+        }
+        if (detect_embedded_issues(ast, config, patterns, count) != 0) ok = false;
+    }
+    if (!ok) file_report_add_error(fr, "Out of memory during analysis");
+
+    for (size_t i = 0; i < count; i++) {
+        if (!functions[i]) continue;
+        suppressions_apply(suppressions, config, functions[i]->patterns, functions[i]->dead_code);
+        functions[i]->severity = determine_severity(functions[i], config);
+        if (file_report_add_function(fr, functions[i]) != 0)
+            function_report_free(functions[i]);
+    }
+    suppressions_free(suppressions);
+    free(patterns);
 }
 
 /* Analyze a single source file */
@@ -69,14 +100,21 @@ static FileReport *_analyze_file(SourceFile *sf, AnalysisConfig *config)
     size_t count = 0, next = 0;
     ComplexityResult **results = estimate_program_complexity(ast, &count);
     if (!results) file_report_add_error(fr, "Out of memory during analysis");
+    FunctionReport **functions = (FunctionReport **)calloc(count + 1, sizeof(*functions));
+    if (!functions) {
+        file_report_add_error(fr, "Out of memory during analysis");
+        for (size_t i = 0; results && i < count; i++) complexity_result_free(results[i]);
+        count = 0;
+    }
     for (size_t i = 0; next < count && i < ast->data.block.stmts.count; i++) {
         CioptNode *stmt = ast->data.block.stmts.nodes[i];
         if (stmt->type != CIOPT_NODE_FUNCTION_DEF) continue;
-        FunctionReport *func_report = _analyze_function(stmt, results[next++], config);
-        if (func_report && file_report_add_function(fr, func_report) != 0)
-            function_report_free(func_report);
+        functions[next] = _analyze_function(stmt, results[next], config);
+        next++;
     }
     free(results);
+    if (functions) _finish_functions(fr, ast, sf, functions, count, config);
+    free(functions);
 
     ciopt_node_free(ast);
     return fr;

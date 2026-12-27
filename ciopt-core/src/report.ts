@@ -1,7 +1,7 @@
 import * as path from 'path';
 
 /** The parts of `ciopt analyze --format json` that the report uses. */
-export interface AntiPattern { name: string; severity: string; lineno: number; description: string; suggestion: string; }
+export interface AntiPattern { name: string; severity: string; lineno: number; description: string; suggestion: string; call_path?: string; }
 export interface DeadCode { kind: string; lineno: number; description: string; }
 export interface FunctionReport {
     name: string;
@@ -55,7 +55,7 @@ function renderFunction(f: FunctionReport): string {
     const severity = severityOf(f.severity);
     const complexity = f.complexity ?? 'Unknown';
     const findings = [
-        ...f.anti_patterns.map(p => `<strong>Line ${escapeHtml(p.lineno)}:</strong> ${escapeHtml(p.description)}<br>${escapeHtml(p.suggestion)}`),
+        ...f.anti_patterns.map(p => `<strong>Line ${escapeHtml(p.lineno)}:</strong> ${escapeHtml(p.description)}<br>${p.call_path ? `Call path: ${escapeHtml(p.call_path)}<br>` : ''}${escapeHtml(p.suggestion)}`),
         ...f.dead_code.map(d => `<strong>Line ${escapeHtml(d.lineno)}:</strong> ${escapeHtml(d.description)}`),
         ...(f.warnings ?? []).map(escapeHtml),
     ];

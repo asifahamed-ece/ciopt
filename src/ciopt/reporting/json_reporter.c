@@ -114,7 +114,8 @@ static void _render_function(StringBuilder *sb, const FunctionReport *func)
         _json_string(sb, "severity",
                      ap->severity == PATTERN_CRITICAL ? "critical" :
                      ap->severity == PATTERN_WARNING ? "warning" : "info", ", ");
-        sb_appendf(sb, "\"lineno\": %d, ", ap->lineno);
+        sb_appendf(sb, "\"lineno\": %d, \"end_lineno\": %d, ", ap->lineno, ap->end_lineno);
+        if (ap->call_path) _json_string(sb, "call_path", ap->call_path, ", ");
         _json_string(sb, "description", ap->description, ", ");
         _json_string(sb, "suggestion", ap->suggestion, "}");
     }

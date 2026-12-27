@@ -21,6 +21,7 @@ void pattern_analysis_free(PatternAnalysis *pa)
         free(pa->anti_patterns[i].description);
         free(pa->anti_patterns[i].suggestion);
         free(pa->anti_patterns[i].estimated_impact);
+        free(pa->anti_patterns[i].call_path);
     }
     free(pa->anti_patterns);
     free(pa);
@@ -50,9 +51,22 @@ int pattern_analysis_add(PatternAnalysis *pa, const char *name,
     p->description = strdup(desc);
     p->suggestion = strdup(suggestion);
     p->estimated_impact = strdup(impact);
+    p->call_path = NULL;
 
     if (sev == PATTERN_CRITICAL) pa->critical_count++;
     else if (sev == PATTERN_WARNING) pa->warning_count++;
+    return 0;
+}
+
+int pattern_analysis_add_embedded(PatternAnalysis *pa, const char *name,
+                                  PatternSeverity sev, int lineno, int end_lineno,
+                                  const char *desc, const char *suggestion,
+                                  const char *call_path)
+{
+    if (pattern_analysis_add(pa, name, CATEGORY_EMBEDDED, sev, lineno, end_lineno,
+                             desc, suggestion, "Interrupt safety") != 0)
+        return -1;
+    if (call_path) pa->anti_patterns[pa->count - 1].call_path = strdup(call_path);
     return 0;
 }
 

@@ -132,6 +132,10 @@ const char *save_html_report(AnalysisReport *report, const char *output_path)
                     _put_escaped(fp, ap->name);
                     fprintf(fp, "</strong> (L%d): ", ap->lineno);
                     _put_escaped(fp, ap->description);
+                    if (ap->call_path) {
+                        fprintf(fp, "<br>    Call path: ");
+                        _put_escaped(fp, ap->call_path);
+                    }
                     fprintf(fp, "<br>    <span class=\"suggestion\">💡 ");
                     _put_escaped(fp, ap->suggestion);
                     fprintf(fp, "</span>");

@@ -97,6 +97,8 @@ struct CioptNode {
             CioptNode *params;   /* parameter list */
             CioptNode *return_type;
             bool has_syntax_error;   /* some of the body was not understood */
+            bool is_static;
+            bool is_isr;             /* ISR(...) or an interrupt attribute */
         } func_def;
 
         struct {
@@ -109,6 +111,8 @@ struct CioptNode {
             char *name;
             CioptNode *type;
             CioptNode *init;
+            bool is_static;
+            bool is_volatile;        /* the object itself, not what it points to */
         } var_decl;
 
         struct {
