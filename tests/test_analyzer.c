@@ -556,13 +556,16 @@ static void test_macros(void)
     check_macro("#define M(s) p(\"// /* \\\"\", ')', s)", "M", "p(\"// /* \\\"\", ')', s)", 1);
     check_macro("#define M(x) one\n#undef M\n\n#define M(x) two\n", "M", "two", 4);
     check_macro("#define M(...)\n", "M", "", 1);
-    check_macro("#define M (x) + 1\n", "M", NULL, 0);
+    check_macro("#define M (x) + 1\n", "M", "(x) + 1", 1);
     check_macro("#define printf my_printf // c\n", "printf", "my_printf", 1);
     check_macro("#define UNLOCK taskEXIT_CRITICAL", "UNLOCK", "taskEXIT_CRITICAL", 1);
     check_macro("#define UNLOCK exit_critical (&mux, f(2))", "UNLOCK", "exit_critical (&mux, f(2))", 1);
-    check_macro("#define N 5\n", "N", NULL, 0);
-    check_macro("#define N f(1) + g(2)\n", "N", NULL, 0);
-    check_macro("#define N\n", "N", NULL, 0);
+    check_macro("#define N 5\n", "N", "5", 1);
+    check_macro("#define N f(1) + g(2)\n", "N", "f(1) + g(2)", 1);
+    check_macro("#define N\n", "N", "", 1);
+    check_macro("#if 0\n#define N 1\n#endif\n", "N", NULL, 0);
+    check_macro("#if 0\n#ifdef A\n#else\n#define N 1\n#endif\n#else\n#define N 2\n#endif\n", "N", "2", 7);
+    check_macro("#if 01\n#define N 1\n#endif\n", "N", "1", 2);
     check_macro("// #define M() x\nchar *s = \"\\\n#define M() x\";\n", "M", NULL, 0);
     TEST("no macro without a tree", ciopt_find_macro(NULL, "M") == NULL);
 }

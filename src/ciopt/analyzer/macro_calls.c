@@ -8,13 +8,20 @@
 #define MAX_MACRO_DEPTH 8
 #define MAX_MACRO_WORDS 300
 
+/* The definition of the same name before this one, or NULL. */
+static const CioptMacro *_earlier(const FileIndex *index, const CioptMacro *macro)
+{
+    return macro > index->program->data.program.macros && strcmp(macro[-1].name, macro->name) == 0
+        ? macro - 1 : NULL;
+}
+
 static bool _has_word_within(const FileIndex *index, const char *macro, WordTest test,
                              int depth, int *words_left)
 {
-    const CioptMacro *found = ciopt_find_macro(index->program, macro);
-    const CioptMacro *first = index->program->data.program.macros;
     /* Every definition of the name counts, whatever #if it is in */
-    for (; found && found >= first && strcmp(found->name, macro) == 0; found--) {
+    for (const CioptMacro *found = ciopt_find_macro(index->program, macro); found;
+         found = _earlier(index, found)) {
+        if (--*words_left < 0) return true;
         for (const char *p = found->body; *p;) {
             char word[64];
             size_t n = 0;
@@ -29,7 +36,6 @@ static bool _has_word_within(const FileIndex *index, const char *macro, WordTest
                 (depth < MAX_MACRO_DEPTH &&
                  _has_word_within(index, word, test, depth + 1, words_left))) return true;
         }
-        if (found == first) break;
     }
     return false;
 }
@@ -41,19 +47,45 @@ bool macro_has_word(const FileIndex *index, const char *macro, WordTest test)
     return macro && _has_word_within(index, macro, test, 0, &words_left);
 }
 
+/* The body as the only statement of a function. NULL if out of memory. */
 static CioptNode *_parse_body(const char *body)
 {
     StringBuilder *source = sb_create();
-    if (!source) return NULL;
-    sb_appendf(source, "void f(void) { %s\n;}", body);
+    bool ok = sb_appendf(source, "void f(void) { %s\n;}", body) == 0;
     char *text = NULL;
     sb_free(source, &text);
-    if (!text) return NULL;
-    /* printf(format, ##__VA_ARGS__) */
-    for (char *paste = text; (paste = strstr(paste, "##")) != NULL;) paste[0] = paste[1] = ' ';
-    CioptNode *program = ts_parse_c_buffer(text, strlen(text), NULL);
+    CioptNode *program = NULL;
+    TsParseInfo info = { 0 };
+    if (ok) {
+        /* printf(format, ##__VA_ARGS__) */
+        for (char *paste = text; (paste = strstr(paste, "##")) != NULL;) paste[0] = paste[1] = ' ';
+        program = ts_parse_c_buffer(text, strlen(text), &info);
+    }
     free(text);
-    return program;
+    if (!info.out_of_memory) return program;
+    ciopt_node_free(program);
+    return NULL;
+}
+
+/* With different definitions, as in #if and #else, nobody says which one holds. */
+static bool _has_one_meaning(const FileIndex *index, const CioptMacro *macro)
+{
+    const char *params = macro->params ? macro->params : "";
+    for (const CioptMacro *other = macro; (other = _earlier(index, other)) != NULL;)
+        if (strcmp(other->body, macro->body) != 0 || !other->params != !macro->params ||
+            (other->params && strcmp(other->params, params) != 0)) return false;
+    return true;
+}
+
+static bool _is_param(const CioptMacro *macro, const char *name)
+{
+    size_t length = strlen(name);
+    for (const char *p = macro->params; p && *p;) {
+        size_t n = strcspn(p, ", \t.");
+        if (n == length && strncmp(p, name, n) == 0) return true;
+        p += n ? n : 1;
+    }
+    return false;
 }
 
 /* The call or the other name that a macro stands for, or NULL. */
@@ -61,7 +93,7 @@ static const CioptNode *_expand(FileIndex *index, const CioptMacro *macro)
 {
     CioptNode *tree = (CioptNode *)hashmap_get(index->expansions, macro->name);
     if (!tree) {
-        tree = _parse_body(macro->body);
+        tree = _parse_body(_has_one_meaning(index, macro) ? macro->body : "");
         if (!tree || hashmap_put(index->expansions, macro->name, tree) != 0) {
             ciopt_node_free(tree);
             index->failed = true;
@@ -79,8 +111,9 @@ static const CioptNode *_expand(FileIndex *index, const CioptMacro *macro)
         if (body && expr) return NULL;
         if (expr) body = expr;      /* a semicolon in the body leaves an empty statement */
     }
-    return body && (body->type == CIOPT_NODE_IDENTIFIER ||
-                    (body->type == CIOPT_NODE_CALL && !body->data.call.callee)) ? body : NULL;
+    const char *name = !body ? NULL : body->type == CIOPT_NODE_IDENTIFIER ? body->data.identifier.name :
+                       body->type == CIOPT_NODE_CALL && !body->data.call.callee ? body->data.call.name : NULL;
+    return name && !_is_param(macro, name) ? body : NULL;
 }
 
 /* A function of this file comes first, then a macro, then the outside world. */
@@ -111,4 +144,26 @@ CallSite resolve_call(FileIndex *index, const EmbeddedFunction *function, const 
         name = body->type == CIOPT_NODE_CALL ? body->data.call.name : body->data.identifier.name;
     }
     return site;
+}
+
+/* A timeout, or what the macro given as a timeout stands for. */
+static const CioptNode *_timeout(FileIndex *index, const EmbeddedFunction *function, const CioptNode *node)
+{
+    const CioptNode *plain = without_casts(node);
+    if (!plain || plain->type != CIOPT_NODE_IDENTIFIER || is_local(function, plain->data.identifier.name))
+        return node;
+    const CioptMacro *macro = ciopt_find_macro(index->program, plain->data.identifier.name);
+    const CioptNode *body = macro ? _expand(index, macro) : NULL;
+    return body ? body : node;
+}
+
+bool waits(FileIndex *index, const EmbeddedFunction *function, const CallSite *site, size_t argument)
+{
+    const CioptNodeList *args = &site->call->data.call.args;
+    if (argument >= args->count) return false;
+    const CioptNode *timeout = args->nodes[argument];
+    /* In a macro the name may be a parameter */
+    if (site->call == site->node) timeout = _timeout(index, function, timeout);
+    Value value = evaluate(function, timeout);
+    return value.kind == VALUE_KNOWN && value.number != 0;
 }

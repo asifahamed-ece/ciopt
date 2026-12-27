@@ -1,6 +1,7 @@
 #ifndef CIOPT_SOURCE_CLEANER_H
 #define CIOPT_SOURCE_CLEANER_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -25,6 +26,7 @@ typedef struct {
     SourceMark *items;      /* in order of position */
     size_t count;
     size_t capacity;
+    bool failed;            /* out of memory: marks are missing */
 } SourceMarks;
 
 /* Tree-sitter sees the source before the preprocessor, so a few very common

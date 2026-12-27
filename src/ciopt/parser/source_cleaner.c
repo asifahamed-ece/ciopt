@@ -393,7 +393,7 @@ static void _add_mark(SourceMarks *marks, size_t position, unsigned kinds)
     if (marks->count == marks->capacity) {
         size_t capacity = marks->capacity ? marks->capacity * 2 : 32;
         SourceMark *grown = (SourceMark *)realloc(marks->items, capacity * sizeof(SourceMark));
-        if (!grown) return;
+        if (!grown) { marks->failed = true; return; }
         marks->items = grown;
         marks->capacity = capacity;
     }

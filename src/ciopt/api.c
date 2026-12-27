@@ -44,6 +44,7 @@ static void _finish_functions(FileReport *fr, CioptNode *ast, const SourceFile *
     PatternAnalysis **patterns = (PatternAnalysis **)calloc(count + 1, sizeof(*patterns));
     Suppressions *suppressions = suppressions_read(sf->content, sf->content_len);
     bool ok = patterns && suppressions;
+    for (size_t i = 0; i < count; i++) ok = ok && functions[i] && functions[i]->name;
 
     if (patterns && config->detect_embedded_issues) {
         for (size_t i = 0; i < count; i++) {
@@ -60,8 +61,10 @@ static void _finish_functions(FileReport *fr, CioptNode *ast, const SourceFile *
         if (!functions[i]) continue;
         suppressions_apply(suppressions, config, functions[i]->patterns, functions[i]->dead_code);
         functions[i]->severity = determine_severity(functions[i], config);
-        if (file_report_add_function(fr, functions[i]) != 0)
+        if (file_report_add_function(fr, functions[i]) != 0) {
             function_report_free(functions[i]);
+            file_report_add_error(fr, "Out of memory during analysis");
+        }
     }
     suppressions_free(suppressions);
     free(patterns);
@@ -85,6 +88,7 @@ static FileReport *_analyze_file(SourceFile *sf, AnalysisConfig *config)
         return fr;
     }
     char message[128];
+    if (info.out_of_memory) file_report_add_error(fr, "Out of memory while reading the file");
     if (info.first_error_line) {
         snprintf(message, sizeof(message),
                  "Line %d: syntax not understood; results may be incomplete", info.first_error_line);

@@ -43,42 +43,48 @@ static char *_skip_name(char *text)
     return text;
 }
 
-/* True for `name` and `name(...)`. */
-static bool _is_name_or_call(const char *body)
-{
-    SourceText text = { body, strlen(body) };
-    Token token = source_token_at(&text, 0);
-    if (token.kind != TOKEN_WORD || isdigit((unsigned char)body[0])) return false;
-    token = source_token_at(&text, token.end);
-    if (token.kind == TOKEN_END) return true;
-    if (token.kind != '(') return false;
-    for (int depth = 1; depth > 0;) {
-        token = source_token_at(&text, token.end);
-        if (token.kind == TOKEN_END) return false;
-        if (token.kind == '(') depth++;
-        if (token.kind == ')') depth--;
-    }
-    return source_token_at(&text, token.end).kind == TOKEN_END;
-}
-
-/* Split `#define name(parameters) body`. False if it is something else. */
+/* Split `#define name(params) body`; the name stays NULL for another directive.
+ * False if out of memory. */
 static bool _parse_define(char *line, CioptMacro *macro)
 {
     char *word = _skip_space(line + 1);
     char *end = _skip_name(word);
-    if (end - word != 6 || memcmp(word, "define", 6) != 0) return false;
+    if (end - word != 6 || memcmp(word, "define", 6) != 0) return true;
     char *name = _skip_space(end);
-    end = _skip_name(name);
-    if (end == name) return false;
-    bool has_params = *end == '(';
-    char *body = has_params ? strchr(end, ')') : end;
-    if (!body) return false;
-    body = _skip_space(has_params ? body + 1 : body);
-    if (!has_params && !_is_name_or_call(body)) return false;
+    char *body = end = _skip_name(name);
+    if (end == name) return true;
+    char *params = *end == '(' ? end + 1 : NULL;
+    if (params) {
+        body = strchr(params, ')');
+        if (!body) return true;
+        *body++ = '\0';
+    }
+    body = _skip_space(body);
+    macro->body = strdup(body);
+    if (params) macro->params = strdup(params);
     *end = '\0';
     macro->name = strdup(name);
-    macro->body = strdup(body);
-    return macro->name && macro->body;
+    return macro->name && macro->body && (macro->params || !params);
+}
+
+/* How many #if groups are open, counted from an #if 0. In compiled code it is 0. */
+static int _off_depth(char *line, int depth)
+{
+    char *word = _skip_space(line + 1);
+    if (strncmp(word, "if", 2) == 0) {
+        char *end = _skip_name(word);
+        if (depth > 0) return depth + 1;
+        return end - word == 2 && strcmp(_skip_space(end), "0") == 0;
+    }
+    if (depth > 0 && strncmp(word, "endif", 5) == 0) return depth - 1;
+    return depth == 1 && strncmp(word, "el", 2) == 0 ? 0 : depth;
+}
+
+static void _free_macro(CioptMacro *macro)
+{
+    free(macro->name);
+    free(macro->params);
+    free(macro->body);
 }
 
 static int _compare_macros(const void *a, const void *b)
@@ -104,24 +110,26 @@ static bool _add_macro(CioptNode *program, CioptMacro macro, size_t *capacity)
     return true;
 }
 
-void collect_macros(const char *source, size_t length, CioptNode *program)
+bool collect_macros(const char *source, size_t length, CioptNode *program)
 {
     SourceText text = { source, length };
     size_t capacity = 0, counted = 0;
-    int lineno = 1;
-    for (Token token = source_token_at(&text, 0); token.kind != TOKEN_END;
+    int lineno = 1, off = 0;
+    bool ok = true;
+    for (Token token = source_token_at(&text, 0); ok && token.kind != TOKEN_END;
          token = source_token_at(&text, token.end)) {
         if (token.kind != TOKEN_DIRECTIVE) continue;
         for (; counted < token.start; counted++) lineno += source[counted] == '\n';
-        CioptMacro macro = { NULL, NULL, lineno };
+        CioptMacro macro = { .lineno = lineno };
         char *line = _flatten(&text, token);
-        if (!line || !_parse_define(line, &macro) || !_add_macro(program, macro, &capacity)) {
-            free(macro.name);
-            free(macro.body);
-        }
+        if (line) off = _off_depth(line, off);
+        ok = line && (off > 0 || _parse_define(line, &macro));
+        if (ok && macro.name) ok = _add_macro(program, macro, &capacity);
+        if (!ok || !macro.name) _free_macro(&macro);
         free(line);
     }
     if (program->data.program.macros_count > 1)
         qsort(program->data.program.macros, program->data.program.macros_count,
               sizeof(CioptMacro), _compare_macros);
+    return ok;
 }

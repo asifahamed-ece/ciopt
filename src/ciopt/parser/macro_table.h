@@ -7,10 +7,9 @@
 extern "C" {
 #endif
 
-/* Store the macros of the source in a PROGRAM node: those with parameters, and
- * those that are only another name or a call, such as
- * `#define printf my_printf`. */
-void collect_macros(const char *source, size_t length, CioptNode *program);
+/* Store the macros of the source in a PROGRAM node, without those inside #if 0.
+ * Returns false when out of memory. */
+bool collect_macros(const char *source, size_t length, CioptNode *program);
 
 #ifdef __cplusplus
 }

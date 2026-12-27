@@ -102,6 +102,9 @@ bool is_unchanged_local(const EmbeddedFunction *function, const char *name);
 const CioptNode *without_casts(const CioptNode *node);
 bool name_in(const char *name, const char *const *names, size_t count);
 
+/* A pattern that ends in * stands for all names that begin like it. */
+bool matches_name(const char *pattern, const char *name);
+
 /* Is one of these lower-case words anywhere in the name, in any case? */
 bool contains_word(const char *name, const char *const *words, size_t count);
 
@@ -114,8 +117,8 @@ bool depends_on_parameter(const EmbeddedFunction *function, CioptNode *node);
 /* What a constant expression or a timeout comes to. */
 Value evaluate(const EmbeddedFunction *function, const CioptNode *node);
 
-/* Is this argument certainly a wait of more than 0? */
-bool is_nonzero_argument(const EmbeddedFunction *function, const CioptNode *call, size_t argument);
+/* Is this argument of the call certainly a wait of more than 0? */
+bool waits(FileIndex *index, const EmbeddedFunction *function, const CallSite *site, size_t argument);
 
 void report_finding(FileIndex *index, size_t function, const char *rule, PatternSeverity severity,
                     int lineno, int end_lineno, const char *description,

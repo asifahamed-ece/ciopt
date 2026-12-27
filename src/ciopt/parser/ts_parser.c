@@ -91,10 +91,20 @@ static char *_text(Parser *ps, TSNode node)
     uint32_t start = ts_node_start_byte(node);
     size_t len = ts_node_end_byte(node) - start;
     char *text = (char *)malloc(len + 1);
-    if (!text) return NULL;
+    if (!text) {
+        ps->info.out_of_memory = true;
+        return NULL;
+    }
     memcpy(text, ps->source + start, len);
     text[len] = '\0';
     return text;
+}
+
+static char *_copy(Parser *ps, const char *text)
+{
+    char *copy = strdup(text);
+    if (!copy) ps->info.out_of_memory = true;
+    return copy;
 }
 
 static bool _is_conditional_group(TSNode node)
@@ -122,12 +132,14 @@ static bool _text_is(Parser *ps, TSNode node, const char *text)
     return name.text && name.len == strlen(text) && memcmp(name.text, text, name.len) == 0;
 }
 
-static CioptNode *_new_node(CioptNodeType type, TSNode node)
+static CioptNode *_new_node(Parser *ps, CioptNodeType type, TSNode node)
 {
     CioptNode *result = ciopt_node_create(type, (int)ts_node_start_point(node).row + 1);
     if (result) {
         result->end_lineno = (int)ts_node_end_point(node).row + 1;
         result->col_offset = (int)ts_node_start_point(node).column;
+    } else {
+        ps->info.out_of_memory = true;
     }
     return result;
 }
@@ -139,10 +151,12 @@ static CioptNode *_convert_field(Parser *ps, TSNode node, const char *name)
     return ts_node_is_null(child) ? NULL : _convert(ps, child);
 }
 
-static void _append(CioptNodeList *list, CioptNode *node)
+static void _append(Parser *ps, CioptNodeList *list, CioptNode *node)
 {
-    if (node && ciopt_node_list_add(list, node) != 0)
+    if (node && ciopt_node_list_add(list, node) != 0) {
         ciopt_node_free(node);
+        ps->info.out_of_memory = true;
+    }
 }
 
 /* =========================================================================
@@ -243,7 +257,7 @@ static void _add_binding(Parser *ps, Binding binding)
     if (ps->bindings_count == ps->bindings_capacity) {
         size_t capacity = ps->bindings_capacity ? ps->bindings_capacity * 2 : 32;
         Binding *grown = (Binding *)realloc(ps->bindings, capacity * sizeof(Binding));
-        if (!grown) return;
+        if (!grown) { ps->info.out_of_memory = true; return; }
         ps->bindings = grown;
         ps->bindings_capacity = capacity;
     }
@@ -501,25 +515,34 @@ static bool _is_transparent(TSNode node)
 
 static void _append_children(Parser *ps, CioptNodeList *list, TSNode node, int depth);
 
+/* A constant that this file defines, always as 0. The estimate must not use this:
+ * a build may define the name otherwise. */
+static bool _is_zero(Parser *ps, TSNode condition)
+{
+    const Binding *constant = _is(condition, "identifier") ? _find_constant(ps, condition) : NULL;
+    return constant && constant->is_exact && constant->exact_value == 0;
+}
+
 /* Inside a function #if/#else are alternatives, like if/else. Listing them one
  * after the other would make the second look unreachable after a return. */
 static CioptNode *_convert_conditional_group(Parser *ps, TSNode node, int depth)
 {
-    CioptNode *result = _new_node(CIOPT_NODE_IF, node);
-    CioptNode *body = _new_node(CIOPT_NODE_BLOCK, node);
+    CioptNode *result = _new_node(ps, CIOPT_NODE_IF, node);
+    CioptNode *body = _new_node(ps, CIOPT_NODE_BLOCK, node);
     if (!result || !body) {
         ciopt_node_free(result);
         ciopt_node_free(body);
         return NULL;
     }
     result->data.if_stmt.then_body = body;
+    result->data.if_stmt.then_is_off = _is_zero(ps, _field(node, "condition"));
     _append_children(ps, &body->data.block.stmts, node, depth + 1);
 
     TSNode alternative = _field(node, "alternative");
     if (_is_conditional_group(alternative) && depth < MAX_AST_DEPTH) {
         result->data.if_stmt.else_body = _convert_conditional_group(ps, alternative, depth + 1);
     } else if (_is(alternative, "preproc_else")) {
-        CioptNode *other = _new_node(CIOPT_NODE_BLOCK, alternative);
+        CioptNode *other = _new_node(ps, CIOPT_NODE_BLOCK, alternative);
         if (other) _append_children(ps, &other->data.block.stmts, alternative, depth + 1);
         result->data.if_stmt.else_body = other;
     }
@@ -529,11 +552,11 @@ static CioptNode *_convert_conditional_group(Parser *ps, TSNode node, int depth)
 static void _append_converted(Parser *ps, CioptNodeList *list, TSNode child, int depth)
 {
     if (ps->in_function && _is_conditional_group(child)) {
-        _append(list, _convert_conditional_group(ps, child, depth));
+        _append(ps, list, _convert_conditional_group(ps, child, depth));
         return;
     }
     if (_is_transparent(child)) _append_children(ps, list, child, depth + 1);
-    else _append(list, _convert(ps, child));
+    else _append(ps, list, _convert(ps, child));
 }
 
 static void _append_children(Parser *ps, CioptNodeList *list, TSNode node, int depth)
@@ -571,16 +594,16 @@ static CioptNode *_convert_params(Parser *ps, TSNode declarator)
     TSNode params = _field(function, "parameters");
     if (ts_node_is_null(params)) return NULL;
 
-    CioptNode *list = _new_node(CIOPT_NODE_PARAM_LIST, params);
+    CioptNode *list = _new_node(ps, CIOPT_NODE_PARAM_LIST, params);
     if (!list) return NULL;
     for (uint32_t i = 0; i < ts_node_named_child_count(params); i++) {
         TSNode param = ts_node_named_child(params, i);
         char *name = _text(ps, _param_node(param));
         if (!name) continue;
-        CioptNode *id = _new_node(CIOPT_NODE_IDENTIFIER, param);
+        CioptNode *id = _new_node(ps, CIOPT_NODE_IDENTIFIER, param);
         if (id) id->data.identifier.name = name;
         else free(name);
-        _append(&list->data.block.stmts, id);
+        _append(ps, &list->data.block.stmts, id);
     }
     return list;
 }
@@ -646,7 +669,7 @@ static void _add_prototype(Parser *ps, Name name, unsigned kinds)
     if (ps->prototypes_count == ps->prototypes_capacity) {
         size_t capacity = ps->prototypes_capacity ? ps->prototypes_capacity * 2 : 8;
         Prototype *grown = (Prototype *)realloc(ps->prototypes, capacity * sizeof(Prototype));
-        if (!grown) return;
+        if (!grown) { ps->info.out_of_memory = true; return; }
         ps->prototypes = grown;
         ps->prototypes_capacity = capacity;
     }
@@ -708,11 +731,11 @@ static unsigned _function_kinds(Parser *ps, TSNode node)
 
 static CioptNode *_convert_function(Parser *ps, TSNode node)
 {
-    CioptNode *func = _new_node(CIOPT_NODE_FUNCTION_DEF, node);
+    CioptNode *func = _new_node(ps, CIOPT_NODE_FUNCTION_DEF, node);
     if (!func) return NULL;
     TSNode declarator = _field(node, "declarator");
     func->data.func_def.name = _declared_name(ps, declarator);
-    if (!func->data.func_def.name) func->data.func_def.name = strdup("<anonymous>");
+    if (!func->data.func_def.name) func->data.func_def.name = _copy(ps, "<anonymous>");
     if (!func->data.func_def.name) {
         ciopt_node_free(func);
         return NULL;
@@ -740,7 +763,7 @@ static void _finish_prototype(Parser *ps, TSNode declarator, CioptNodeList *decl
  * node when there are several. */
 static CioptNode *_convert_declaration(Parser *ps, TSNode node)
 {
-    CioptNode *group = _new_node(CIOPT_NODE_COMMA, node);
+    CioptNode *group = _new_node(ps, CIOPT_NODE_COMMA, node);
     if (!group) return NULL;
     unsigned specifiers = 0;
     bool in_specifiers = true;
@@ -761,7 +784,7 @@ static CioptNode *_convert_declaration(Parser *ps, TSNode node)
             TSNode function = _function_declarator(declarator);
             bool is_function = !has_init && !ts_node_is_null(function) &&
                                _is(_field(function, "declarator"), "identifier");
-            CioptNode *decl = _new_node(is_function ? CIOPT_NODE_FUNCTION_DECL
+            CioptNode *decl = _new_node(ps, is_function ? CIOPT_NODE_FUNCTION_DECL
                                                     : CIOPT_NODE_VARIABLE_DECL, declarator);
             if (!decl) continue;
             char *name = _declared_name(ps, declarator);
@@ -774,7 +797,7 @@ static CioptNode *_convert_declaration(Parser *ps, TSNode node)
                 decl->data.var_decl.is_volatile = _is_volatile(ps, declarator, specifiers);
                 if (has_init) decl->data.var_decl.init = _convert_field(ps, declarator, "value");
             }
-            _append(&group->data.comma.exprs, decl);
+            _append(ps, &group->data.comma.exprs, decl);
         } while (ts_tree_cursor_goto_next_sibling(&cursor));
     }
     ts_tree_cursor_delete(&cursor);
@@ -796,7 +819,7 @@ static CioptNode *_convert_declaration(Parser *ps, TSNode node)
 /* A node whose children all go into one list: blocks and expression groups. */
 static CioptNode *_convert_group(Parser *ps, TSNode node, CioptNodeType type)
 {
-    CioptNode *group = _new_node(type, node);
+    CioptNode *group = _new_node(ps, type, node);
     if (group)
         _append_children(ps, type == CIOPT_NODE_COMMA ? &group->data.comma.exprs
                                                       : &group->data.block.stmts, node, 0);
@@ -814,7 +837,7 @@ static CioptNode *_convert_first_child(Parser *ps, TSNode node)
 
 static CioptNode *_convert_case(Parser *ps, TSNode node)
 {
-    CioptNode *result = _new_node(CIOPT_NODE_CASE, node);
+    CioptNode *result = _new_node(ps, CIOPT_NODE_CASE, node);
     if (!result) return NULL;
     result->data.case_stmt.value = _convert_field(ps, node, "value");
     /* _append_children skips the "value" field, leaving the statements */
@@ -822,9 +845,9 @@ static CioptNode *_convert_case(Parser *ps, TSNode node)
     return result;
 }
 
-static CioptNode *_int_node(TSNode node, long long value, bool is_exact)
+static CioptNode *_int_node(Parser *ps, TSNode node, long long value, bool is_exact)
 {
-    CioptNode *result = _new_node(CIOPT_NODE_INT_LITERAL, node);
+    CioptNode *result = _new_node(ps, CIOPT_NODE_INT_LITERAL, node);
     if (result) {
         result->data.int_literal.value = value;
         result->data.int_literal.is_exact = is_exact;
@@ -840,12 +863,12 @@ static CioptNode *_convert_number(Parser *ps, TSNode node)
     bool is_float = strpbrk(text, hex ? ".pP" : ".eE") != NULL;
     CioptNode *result;
     if (is_float) {
-        result = _new_node(CIOPT_NODE_FLOAT_LITERAL, node);
+        result = _new_node(ps, CIOPT_NODE_FLOAT_LITERAL, node);
         if (result) result->data.float_literal.value = strtod(text, NULL);
     } else {
         long long value;
         bool is_exact = _plain_number(text, &value);
-        result = _int_node(node, strtoll(text, NULL, 0), is_exact);
+        result = _int_node(ps, node, strtoll(text, NULL, 0), is_exact);
     }
     free(text);
     return result;
@@ -859,11 +882,11 @@ static CioptNode *_convert_identifier(Parser *ps, TSNode node)
          * enumerator keeps the stand-in, so that `if (OFF)` is not dead code. */
         bool exact = constant->is_exact && ps->is_argument;
         long long value = exact ? constant->exact_value : constant->value;
-        return _int_node(node, value, constant->is_exact && value == constant->exact_value);
+        return _int_node(ps, node, value, constant->is_exact && value == constant->exact_value);
     }
     char *name = _text(ps, node);
     if (!name) return NULL;
-    CioptNode *result = _new_node(CIOPT_NODE_IDENTIFIER, node);
+    CioptNode *result = _new_node(ps, CIOPT_NODE_IDENTIFIER, node);
     if (result) result->data.identifier.name = name;
     else free(name);
     return result;
@@ -871,7 +894,7 @@ static CioptNode *_convert_identifier(Parser *ps, TSNode node)
 
 static CioptNode *_convert_call(Parser *ps, TSNode node)
 {
-    CioptNode *call = _new_node(CIOPT_NODE_CALL, node);
+    CioptNode *call = _new_node(ps, CIOPT_NODE_CALL, node);
     if (!call) return NULL;
     TSNode function = _field(node, "function");
     while (_is(function, "parenthesized_expression") && ts_node_named_child_count(function) == 1)
@@ -887,7 +910,7 @@ static CioptNode *_convert_call(Parser *ps, TSNode node)
 
 static CioptNode *_convert_unary(Parser *ps, TSNode node)
 {
-    CioptNode *result = _new_node(CIOPT_NODE_UNARY_OP, node);
+    CioptNode *result = _new_node(ps, CIOPT_NODE_UNARY_OP, node);
     if (!result) return NULL;
     TSNode op = _field(node, "operator");
     TSNode argument = _field(node, "argument");
@@ -912,12 +935,12 @@ static CioptNode *_convert_kind(Parser *ps, TSNode node)
     if (_is(node, "compound_statement") || _is(node, "attributed_statement"))
         return _convert_group(ps, node, CIOPT_NODE_BLOCK);
     if (_is(node, "expression_statement")) {
-        if ((r = _new_node(CIOPT_NODE_EXPR_STMT, node)))
+        if ((r = _new_node(ps, CIOPT_NODE_EXPR_STMT, node)))
             r->data.expr_stmt.expr = _convert_first_child(ps, node);
         return r;
     }
     if (_is(node, "if_statement")) {
-        if ((r = _new_node(CIOPT_NODE_IF, node))) {
+        if ((r = _new_node(ps, CIOPT_NODE_IF, node))) {
             r->data.if_stmt.condition = _convert_field(ps, node, "condition");
             r->data.if_stmt.then_body = _convert_field(ps, node, "consequence");
             r->data.if_stmt.else_body = _convert_field(ps, node, "alternative");
@@ -925,7 +948,7 @@ static CioptNode *_convert_kind(Parser *ps, TSNode node)
         return r;
     }
     if (_is(node, "for_statement")) {
-        if ((r = _new_node(CIOPT_NODE_FOR, node))) {
+        if ((r = _new_node(ps, CIOPT_NODE_FOR, node))) {
             r->data.for_loop.init = _convert_field(ps, node, "initializer");
             r->data.for_loop.condition = _convert_field(ps, node, "condition");
             r->data.for_loop.update = _convert_field(ps, node, "update");
@@ -934,7 +957,7 @@ static CioptNode *_convert_kind(Parser *ps, TSNode node)
         return r;
     }
     if (_is(node, "while_statement") || _is(node, "do_statement")) {
-        r = _new_node(_is(node, "do_statement") ? CIOPT_NODE_DO_WHILE : CIOPT_NODE_WHILE, node);
+        r = _new_node(ps, _is(node, "do_statement") ? CIOPT_NODE_DO_WHILE : CIOPT_NODE_WHILE, node);
         if (r) {
             r->data.loop.condition = _convert_field(ps, node, "condition");
             r->data.loop.body = _convert_field(ps, node, "body");
@@ -942,7 +965,7 @@ static CioptNode *_convert_kind(Parser *ps, TSNode node)
         return r;
     }
     if (_is(node, "switch_statement")) {
-        if ((r = _new_node(CIOPT_NODE_SWITCH, node))) {
+        if ((r = _new_node(ps, CIOPT_NODE_SWITCH, node))) {
             r->data.switch_stmt.value = _convert_field(ps, node, "condition");
             r->data.switch_stmt.body = _convert_field(ps, node, "body");
         }
@@ -950,19 +973,19 @@ static CioptNode *_convert_kind(Parser *ps, TSNode node)
     }
     if (_is(node, "case_statement")) return _convert_case(ps, node);
     if (_is(node, "return_statement")) {
-        if ((r = _new_node(CIOPT_NODE_RETURN, node)))
+        if ((r = _new_node(ps, CIOPT_NODE_RETURN, node)))
             r->data.return_stmt.value = _convert_first_child(ps, node);
         return r;
     }
-    if (_is(node, "break_statement")) return _new_node(CIOPT_NODE_BREAK, node);
-    if (_is(node, "continue_statement")) return _new_node(CIOPT_NODE_CONTINUE, node);
+    if (_is(node, "break_statement")) return _new_node(ps, CIOPT_NODE_BREAK, node);
+    if (_is(node, "continue_statement")) return _new_node(ps, CIOPT_NODE_CONTINUE, node);
     if (_is(node, "goto_statement")) {
-        if ((r = _new_node(CIOPT_NODE_GOTO, node)))
+        if ((r = _new_node(ps, CIOPT_NODE_GOTO, node)))
             r->data.goto_stmt.name = _text(ps, _field(node, "label"));
         return r;
     }
     if (_is(node, "labeled_statement")) {
-        if ((r = _new_node(CIOPT_NODE_LABEL, node))) {
+        if ((r = _new_node(ps, CIOPT_NODE_LABEL, node))) {
             r->data.label.name = _text(ps, _field(node, "label"));
             r->data.label.body = _convert_first_child(ps, node);
         }
@@ -972,25 +995,25 @@ static CioptNode *_convert_kind(Parser *ps, TSNode node)
     /* Expressions */
     if (_is(node, "identifier")) return _convert_identifier(ps, node);
     if (_is(node, "number_literal")) return _convert_number(ps, node);
-    if (_is(node, "true")) return _int_node(node, 1, true);
-    if (_is(node, "false")) return _int_node(node, 0, true);
+    if (_is(node, "true")) return _int_node(ps, node, 1, true);
+    if (_is(node, "false")) return _int_node(ps, node, 0, true);
     if (_is(node, "null")) {
-        if ((r = _new_node(CIOPT_NODE_IDENTIFIER, node)))
-            r->data.identifier.name = strdup("NULL");
+        if ((r = _new_node(ps, CIOPT_NODE_IDENTIFIER, node)))
+            r->data.identifier.name = _copy(ps, "NULL");
         return r;
     }
-    if (_is(node, "char_literal")) return _new_node(CIOPT_NODE_CHAR_LITERAL, node);
+    if (_is(node, "char_literal")) return _new_node(ps, CIOPT_NODE_CHAR_LITERAL, node);
     if (_is(node, "string_literal") || _is(node, "concatenated_string")) {
-        if ((r = _new_node(CIOPT_NODE_STRING_LITERAL, node)))
+        if ((r = _new_node(ps, CIOPT_NODE_STRING_LITERAL, node)))
             r->data.string_literal.value = _text(ps, node);
         return r;
     }
     /* The operand of sizeof is not evaluated, so it is not converted */
     if (_is(node, "sizeof_expression") || _is(node, "offsetof_expression") ||
         _is(node, "alignof_expression"))
-        return _new_node(CIOPT_NODE_SIZEOF, node);
+        return _new_node(ps, CIOPT_NODE_SIZEOF, node);
     if (_is(node, "binary_expression")) {
-        if ((r = _new_node(CIOPT_NODE_BINARY_OP, node))) {
+        if ((r = _new_node(ps, CIOPT_NODE_BINARY_OP, node))) {
             r->data.binary_op.op = _text(ps, _field(node, "operator"));
             r->data.binary_op.left = _convert_field(ps, node, "left");
             r->data.binary_op.right = _convert_field(ps, node, "right");
@@ -998,7 +1021,7 @@ static CioptNode *_convert_kind(Parser *ps, TSNode node)
         return r;
     }
     if (_is(node, "assignment_expression")) {
-        if ((r = _new_node(CIOPT_NODE_ASSIGNMENT, node))) {
+        if ((r = _new_node(ps, CIOPT_NODE_ASSIGNMENT, node))) {
             r->data.assignment.op = _text(ps, _field(node, "operator"));
             r->data.assignment.target = _convert_field(ps, node, "left");
             r->data.assignment.value = _convert_field(ps, node, "right");
@@ -1010,14 +1033,14 @@ static CioptNode *_convert_kind(Parser *ps, TSNode node)
         return _convert_unary(ps, node);
     if (_is(node, "call_expression")) return _convert_call(ps, node);
     if (_is(node, "subscript_expression")) {
-        if ((r = _new_node(CIOPT_NODE_SUBSCRIPT, node))) {
+        if ((r = _new_node(ps, CIOPT_NODE_SUBSCRIPT, node))) {
             r->data.subscript.object = _convert_field(ps, node, "argument");
             r->data.subscript.index = _convert_field(ps, node, "index");
         }
         return r;
     }
     if (_is(node, "field_expression")) {
-        if ((r = _new_node(CIOPT_NODE_MEMBER_ACCESS, node))) {
+        if ((r = _new_node(ps, CIOPT_NODE_MEMBER_ACCESS, node))) {
             r->data.member_access.object = _convert_field(ps, node, "argument");
             r->data.member_access.member = _text(ps, _field(node, "field"));
             r->data.member_access.arrow = _is(_field(node, "operator"), "->");
@@ -1025,7 +1048,7 @@ static CioptNode *_convert_kind(Parser *ps, TSNode node)
         return r;
     }
     if (_is(node, "conditional_expression")) {
-        if ((r = _new_node(CIOPT_NODE_TERNARY, node))) {
+        if ((r = _new_node(ps, CIOPT_NODE_TERNARY, node))) {
             r->data.ternary.condition = _convert_field(ps, node, "condition");
             r->data.ternary.then_expr = _convert_field(ps, node, "consequence");
             r->data.ternary.else_expr = _convert_field(ps, node, "alternative");
@@ -1033,7 +1056,7 @@ static CioptNode *_convert_kind(Parser *ps, TSNode node)
         return r;
     }
     if (_is(node, "cast_expression")) {
-        if ((r = _new_node(CIOPT_NODE_CAST, node)))
+        if ((r = _new_node(ps, CIOPT_NODE_CAST, node)))
             r->data.cast.expr = _convert_field(ps, node, "value");
         return r;
     }
@@ -1098,6 +1121,7 @@ CioptNode *ts_parse_c_buffer(const char *source, size_t length, TsParseInfo *inf
     cleaned[length] = '\0';
     Parser ps = { .source = cleaned };
     source_clean(cleaned, length, &ps.marks);
+    ps.info.out_of_memory = ps.marks.failed;
     source = cleaned;
     TSTree *tree = ts_parser_set_language(parser, tree_sitter_c())
         ? ts_parser_parse_string(parser, NULL, source, (uint32_t)length) : NULL;
@@ -1110,7 +1134,7 @@ CioptNode *ts_parse_c_buffer(const char *source, size_t length, TsParseInfo *inf
 
         program = _convert_group(&ps, root, CIOPT_NODE_PROGRAM);
         _apply_prototypes(&ps, program);
-        if (program) collect_macros(cleaned, length, program);
+        if (program && !collect_macros(cleaned, length, program)) ps.info.out_of_memory = true;
         if (info) *info = ps.info;
         ts_tree_delete(tree);
     }

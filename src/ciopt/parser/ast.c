@@ -217,6 +217,7 @@ static void _free_macros(CioptNode *program)
 {
     for (size_t i = 0; i < program->data.program.macros_count; i++) {
         free(program->data.program.macros[i].name);
+        free(program->data.program.macros[i].params);
         free(program->data.program.macros[i].body);
     }
     free(program->data.program.macros);

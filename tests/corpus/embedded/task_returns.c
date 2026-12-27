@@ -1,7 +1,7 @@
 // Task functions whose end can be reached.
 static void falls_off(void *arg)
 {
-    work();
+    vTaskDelay(1);
 } // RULE task_returns
 static void returns_early(void *arg)
 {

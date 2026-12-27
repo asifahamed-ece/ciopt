@@ -12,6 +12,9 @@ typedef struct {
     FileIndex *index;
     const EmbeddedFunction *function;
     const bool *returns;        /* per function: its end can be reached */
+    const bool *finishes;       /* the same, but a last call to an outside function may
+                                 * never return; NULL while returns is worked out */
+    bool has_loop;
     HashMap *labels;            /* labels that a reachable goto names */
     bool found_label;
     bool failed;
@@ -56,19 +59,30 @@ static bool _calls_noreturn(CioptNode *node, void *ctx)
     return false;
 }
 
+static bool _comes_back(const char *name)
+{
+    static const char *const names[] = {
+        "ESP_LOG*", "ESP_EARLY_LOG*", "ESP_DRAM_LOG*", "ESP_ERROR_CHECK*", "UNUSED", "__HAL_*", "HAL_*",
+        "printf", "fprintf", "puts", "putchar", "fflush", "free", "memset", "memcpy", "gpio_*",
+        "xQueue*", "vQueue*", "xSemaphore*", "vSemaphore*", "xTask*", "vTaskDelay*", "vTaskResume",
+        "xEventGroup*", "vEventGroup*", "xStreamBuffer*", "vStreamBuffer*", "xMessageBuffer*",
+        "vMessageBuffer*", "xTimer*", "vPortFree", "osDelay*", "osMessageQueue*", "osSemaphore*",
+        "osMutex*", "osEventFlags*", "osThreadFlags*", "taskENTER_CRITICAL*", "taskEXIT_CRITICAL*",
+        "portENTER_CRITICAL*", "portEXIT_CRITICAL*",
+    };
+    for (size_t i = 0; i < COUNT_OF(names); i++)
+        if (matches_name(names[i], name)) return true;
+    return false;
+}
+
 /* A name that may well be an endless loop or the end of the task: APP_EXIT,
  * app_main_loop. Anything in capitals may be a macro that does the same. */
 static bool _is_doubtful(const char *name, bool is_call)
 {
-    static const char *const harmless[] = {
-        "ESP_LOG", "ESP_EARLY_LOG", "ESP_DRAM_LOG", "ESP_ERROR_CHECK", "UNUSED", "__HAL_",
-    };
     static const char *const words[] = {
         "loop", "forever", "exit", "restart", "reboot", "panic", "abort", "_run", "_main",
     };
-    if (!is_call || strstr(name, "EXIT_CRITICAL")) return false;
-    for (size_t i = 0; i < COUNT_OF(harmless); i++)
-        if (strncmp(name, harmless[i], strlen(harmless[i])) == 0) return false;
+    if (!is_call || _comes_back(name)) return false;
     if (contains_word(name, words, COUNT_OF(words))) return true;
     while (*name && !islower((unsigned char)*name)) name++;
     return !*name;
@@ -80,9 +94,12 @@ static bool _is_doubtful_in_macro(const char *word, bool is_call)
     return name_in(word, keywords, COUNT_OF(keywords)) || _is_doubtful(word, is_call);
 }
 
-/* A statement that calls something this file does not show, by such a name or
- * through a pointer. */
-static bool _may_not_return(const Flow *flow, const CioptNode *stmt)
+/* Where a statement is in the function */
+typedef enum { PLACE_INSIDE, PLACE_TOP, PLACE_LAST } Place;
+
+/* A statement that calls something this file does not show, by such a name,
+ * through a pointer, or as the last thing the function does. */
+static bool _may_not_return(const Flow *flow, const CioptNode *stmt, Place place)
 {
     const CioptNode *call = stmt->type == CIOPT_NODE_EXPR_STMT ? stmt->data.expr_stmt.expr :
                             stmt->type == CIOPT_NODE_VARIABLE_DECL ? stmt->data.var_decl.init : NULL;
@@ -92,16 +109,18 @@ static bool _may_not_return(const Flow *flow, const CioptNode *stmt)
     if (!call || (call->type != CIOPT_NODE_CALL && call->type != CIOPT_NODE_IDENTIFIER)) return false;
     CallSite site = resolve_call(flow->index, flow->function, call);
     if (!site.name) return call->type == CIOPT_NODE_CALL;
-    if (site.api) return _is_doubtful(site.api, true);
-    return site.target < 0 && (_is_doubtful(site.name, true) ||
-                               macro_has_word(flow->index, site.name, _is_doubtful_in_macro));
+    bool ends = flow->finishes && place == PLACE_LAST;
+    if (site.target >= 0) return ends && !flow->finishes[site.target];
+    if (site.api) return _is_doubtful(site.api, true) || (ends && !flow->has_loop && !_comes_back(site.api));
+    return _is_doubtful(site.name, true) ||
+           macro_has_word(flow->index, site.name, _is_doubtful_in_macro);
 }
 
 /* =========================================================================
  * Can control get past a statement?
  * ========================================================================= */
 
-static bool _flow(Flow *flow, CioptNode *node, bool live, bool last);
+static bool _flow(Flow *flow, CioptNode *node, bool live, Place place);
 
 static bool _waits_forever(CioptNode *node, void *ctx)
 {
@@ -129,7 +148,7 @@ static bool _flow_loop(Flow *flow, CioptNode *loop, bool live)
     bool breaks = flow->breaks, continues = flow->continues;
     flow->breaks = flow->continues = false;
     bool can_fail = _condition_can_fail(flow, loop);
-    bool repeats = _flow(flow, ciopt_loop_body(loop), live, false) || flow->continues;
+    bool repeats = _flow(flow, ciopt_loop_body(loop), live, PLACE_INSIDE) || flow->continues;
     bool tested = repeats || (live && loop->type != CIOPT_NODE_DO_WHILE);
     bool after = flow->breaks || (tested && can_fail);
     flow->breaks = breaks;
@@ -137,12 +156,12 @@ static bool _flow_loop(Flow *flow, CioptNode *loop, bool live)
     return after;
 }
 
-static bool _flow_switch(Flow *flow, CioptNode *node, bool live)
+static bool _flow_switch(Flow *flow, CioptNode *node, bool live, Place place)
 {
     bool breaks = flow->breaks, outer_live = flow->switch_live, has_default = flow->has_default;
     flow->breaks = flow->has_default = false;
     flow->switch_live = live;
-    bool after = _flow(flow, node->data.switch_stmt.body, false, false);
+    bool after = _flow(flow, node->data.switch_stmt.body, false, place);
     after = after || flow->breaks || (live && !flow->has_default);
     flow->breaks = breaks;
     flow->switch_live = outer_live;
@@ -151,28 +170,31 @@ static bool _flow_switch(Flow *flow, CioptNode *node, bool live)
 }
 
 /* A call that may not return counts at the top level of the function, and
- * where nothing but a return follows it. */
-static bool _flow_block(Flow *flow, const CioptNode *block, bool live, bool last)
+ * where nothing but a break or a return follows it. */
+static bool _flow_block(Flow *flow, const CioptNode *block, bool live, Place place)
 {
     const CioptNodeList *stmts = &block->data.block.stmts;
     bool is_top = block == flow->function->node->data.func_def.body;
     for (size_t i = 0; i < stmts->count; i++) {
-        bool ends = is_top || (i + 1 == stmts->count
-            ? last : stmts->nodes[i + 1]->type == CIOPT_NODE_RETURN);
-        live = _flow(flow, stmts->nodes[i], live, ends);
+        CioptNodeType next = i + 1 < stmts->count ? stmts->nodes[i + 1]->type : CIOPT_NODE_NULL;
+        Place inner = is_top ? PLACE_TOP : PLACE_INSIDE;
+        if (next == CIOPT_NODE_RETURN) inner = PLACE_LAST;
+        else if (next == CIOPT_NODE_NULL || next == CIOPT_NODE_BREAK ||
+                 stmts->nodes[i]->type == CIOPT_NODE_CASE) inner = place;
+        live = _flow(flow, stmts->nodes[i], live, inner);
     }
     return live;
 }
 
-static bool _flow_if(Flow *flow, CioptNode *node, bool live, bool last)
+static bool _flow_if(Flow *flow, CioptNode *node, bool live, Place place)
 {
     CioptNode *condition = node->data.if_stmt.condition;
     if (live && condition && ciopt_any_node(condition, _calls_noreturn, flow)) live = false;
     Value value = { VALUE_UNPROVEN, 0 };
     if (condition) value = evaluate(flow->function, condition);
     bool known = value.kind == VALUE_KNOWN;
-    bool yes = _flow(flow, node->data.if_stmt.then_body, live && !(known && !value.number), last);
-    bool no = _flow(flow, node->data.if_stmt.else_body, live && !(known && value.number), last);
+    bool yes = _flow(flow, node->data.if_stmt.then_body, live && !(known && !value.number), place);
+    bool no = _flow(flow, node->data.if_stmt.else_body, live && !(known && value.number), place);
     /* With #if, nobody says which half is compiled: both have to go on */
     return value.kind == VALUE_UNPROVEN ? yes && no : yes || no;
 }
@@ -185,28 +207,28 @@ static void _reach_label(Flow *flow, const char *name)
     flow->found_label = true;
 }
 
-static bool _flow(Flow *flow, CioptNode *node, bool live, bool last)
+static bool _flow(Flow *flow, CioptNode *node, bool live, Place place)
 {
     if (!node) return live;
     switch (node->type) {
         case CIOPT_NODE_FUNCTION_DEF:
             return live;
         case CIOPT_NODE_BLOCK:
-            return _flow_block(flow, node, live, last);
+            return _flow_block(flow, node, live, place);
         case CIOPT_NODE_IF:
-            return _flow_if(flow, node, live, last);
+            return _flow_if(flow, node, live, place);
         case CIOPT_NODE_FOR:
         case CIOPT_NODE_WHILE:
         case CIOPT_NODE_DO_WHILE:
             return _flow_loop(flow, node, live);
         case CIOPT_NODE_SWITCH:
-            return _flow_switch(flow, node, live);
+            return _flow_switch(flow, node, live, place);
         case CIOPT_NODE_CASE:
             if (!node->data.case_stmt.value) flow->has_default = true;
-            return _flow(flow, node->data.case_stmt.body, live || flow->switch_live, false);
+            return _flow(flow, node->data.case_stmt.body, live || flow->switch_live, place);
         case CIOPT_NODE_LABEL:
             live = live || hashmap_contains(flow->labels, node->data.label.name);
-            return _flow(flow, node->data.label.body, live, last);
+            return _flow(flow, node->data.label.body, live, place);
         case CIOPT_NODE_BREAK:
             flow->breaks = flow->breaks || live;
             return false;
@@ -222,12 +244,18 @@ static bool _flow(Flow *flow, CioptNode *node, bool live, bool last)
             return false;
         default:
             if (!live || ciopt_any_node(node, _calls_noreturn, flow)) return false;
-            return !(last && _may_not_return(flow, node));
+            return place == PLACE_INSIDE || !_may_not_return(flow, node, place);
     }
 }
 
+static bool _is_loop(CioptNode *node, void *ctx)
+{
+    (void)ctx;
+    return ciopt_node_is_loop(node->type);
+}
+
 /* The line where the function returns, or 0 if that is not proven. */
-static int _return_line(FileIndex *index, size_t i, const bool *returns)
+static int _return_line(FileIndex *index, size_t i, const bool *returns, const bool *finishes)
 {
     const EmbeddedFunction *function = &index->functions[i];
     CioptNode *body = function->node->data.func_def.body;
@@ -238,11 +266,13 @@ static int _return_line(FileIndex *index, size_t i, const bool *returns)
     flow.index = index;
     flow.function = function;
     flow.returns = returns;
+    flow.finishes = finishes;
+    flow.has_loop = ciopt_any_node(body, _is_loop, NULL);
     int line = 0;
     for (int pass = 0; pass < MAX_PASSES; pass++) {
         flow.return_line = 0;
         flow.found_label = false;
-        bool after = _flow(&flow, body, true, true);
+        bool after = _flow(&flow, body, true, PLACE_LAST);
         if (flow.found_label && !flow.failed) continue;
         line = flow.return_line ? flow.return_line : after ? function->node->end_lineno : 0;
         break;
@@ -252,14 +282,16 @@ static int _return_line(FileIndex *index, size_t i, const bool *returns)
     return line;
 }
 
-static void _find_returning(FileIndex *index, bool *returns)
+/* Fill in finishes, or returns if finishes is NULL. */
+static void _find_returning(FileIndex *index, bool *returns, bool *finishes)
 {
+    bool *result = finishes ? finishes : returns;
     bool changed = true;
     for (int pass = 0; changed && pass < MAX_PASSES && !index->failed; pass++) {
         changed = false;
         for (size_t i = 0; i < index->count; i++) {
-            if (returns[i] || !_return_line(index, i, returns)) continue;
-            returns[i] = changed = true;
+            if (result[i] || !_return_line(index, i, returns, finishes)) continue;
+            result[i] = changed = true;
         }
     }
 }
@@ -281,11 +313,15 @@ void check_task_returns(FileIndex *index)
     };
     bool *is_task = (bool *)calloc(index->count, sizeof(bool));
     bool *returns = (bool *)calloc(index->count, sizeof(bool));
-    if (is_task && returns) {
+    bool *finishes = (bool *)calloc(index->count, sizeof(bool));
+    if (is_task && returns && finishes) {
         find_passed_functions(index, creators, COUNT_OF(creators), _mark_task, is_task);
-        if (memchr(is_task, true, index->count * sizeof(bool))) _find_returning(index, returns);
+        if (memchr(is_task, true, index->count * sizeof(bool))) {
+            _find_returning(index, returns, NULL);
+            _find_returning(index, returns, finishes);
+        }
         for (size_t i = 0; i < index->count; i++) {
-            int line = is_task[i] ? _return_line(index, i, returns) : 0;
+            int line = is_task[i] ? _return_line(index, i, returns, finishes) : 0;
             if (line)
                 report_finding(index, i, "task_returns", PATTERN_CRITICAL, line, line,
                                "This task function can return, which a FreeRTOS task must never do",
@@ -296,4 +332,5 @@ void check_task_returns(FileIndex *index)
     }
     free(is_task);
     free(returns);
+    free(finishes);
 }

@@ -76,10 +76,10 @@ typedef struct {
     size_t capacity;
 } CioptNodeList;
 
-/* A macro with parameters, or one that is only another name or a call. The body
- * has no comments and is on one line. */
+/* The body and the parameters have no comments and are on one line. */
 typedef struct {
     char *name;
+    char *params;       /* the text between the parentheses, or NULL without them */
     char *body;
     int lineno;
 } CioptMacro;
@@ -144,6 +144,7 @@ struct CioptNode {
             CioptNode *condition;
             CioptNode *then_body;
             CioptNode *else_body;
+            bool then_is_off;    /* #if NAME, where this file defines NAME as 0 */
         } if_stmt;
 
         struct {

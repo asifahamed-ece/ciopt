@@ -20,6 +20,7 @@ extern "C" {
 typedef struct {
     int first_error_line;   /* 0 if the source parsed cleanly */
     int too_deep_line;      /* 0 unless code was nested beyond the limit */
+    bool out_of_memory;     /* parts of the tree or of the macros are missing */
 } TsParseInfo;
 
 /* Parse C source code into our AST.

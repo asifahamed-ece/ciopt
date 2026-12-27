@@ -41,6 +41,13 @@ bool contains_word(const char *name, const char *const *words, size_t count)
     return false;
 }
 
+bool matches_name(const char *pattern, const char *name)
+{
+    size_t length = strlen(pattern);
+    return pattern[length - 1] == '*' ? strncmp(name, pattern, length - 1) == 0
+                                      : strcmp(name, pattern) == 0;
+}
+
 static unsigned _flags(const EmbeddedFunction *function, const char *name)
 {
     return (unsigned)(uintptr_t)hashmap_get(function->variables, name);
@@ -103,6 +110,7 @@ bool is_context_word(const char *name, bool is_call)
 {
     static const char *const words[] = {
         "inisr", "inirq", "isisr", "isirq", "insideinterrupt", "ininterrupt",
+        "interruptnesting", "canyield",
         "handlermode", "isrcontext", "irqcontext", "interruptcontext", "inexception", "ipsr", "icsr",
     };
     static const char *const origins[] = { "fromisr", "fromirq", "frominterrupt" };
@@ -483,18 +491,12 @@ Value evaluate(const EmbeddedFunction *function, const CioptNode *node)
     }
 }
 
-bool is_nonzero_argument(const EmbeddedFunction *function, const CioptNode *call, size_t argument)
-{
-    const CioptNodeList *args = &call->data.call.args;
-    return argument < args->count && _is_number(evaluate(function, args->nodes[argument]), true);
-}
-
 void report_finding(FileIndex *index, size_t function, const char *rule, PatternSeverity severity,
                     int lineno, int end_lineno, const char *description,
                     const char *suggestion, const char *call_path)
 {
     PatternAnalysis *patterns = index->patterns[function];
-    if (patterns && pattern_analysis_add_embedded(patterns, rule, severity, lineno, end_lineno,
+    if (!patterns || pattern_analysis_add_embedded(patterns, rule, severity, lineno, end_lineno,
                                                   description, suggestion, call_path) != 0)
         index->failed = true;
 }

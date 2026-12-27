@@ -24,7 +24,7 @@
 #define PRINTS "slow, and may wait for a lock"
 #define USES_HEAP "slow, and the heap may be in use"
 
-/* A name that ends in * stands for all names that begin like it. */
+/* The names are patterns for matches_name(). */
 static const struct {
     const char *name;
     const char *slow;           /* why it is slow, or NULL if it is forbidden */
@@ -320,15 +320,16 @@ static StringBuilder *_call_path(const Scan *scan, int function, const char *cal
     const char *names[MAX_PATH_NAMES];
     size_t count = 0, limit = MAX_PATH_NAMES;
     const EmbeddedFunction *functions = scan->index->functions;
-    if (!path) return NULL;
+    bool ok = path != NULL;
+    if (!ok) return NULL;
     if (scan->visits[function].depth >= MAX_PATH_NAMES) {
-        sb_appendf(path, "%s -> ... -> ", functions[scan->visits[function].handler].name);
+        ok = sb_appendf(path, "%s -> ... -> ", functions[scan->visits[function].handler].name) == 0;
         limit--;
     }
     for (int i = function; i >= 0 && count < limit; i = scan->visits[i].caller)
         names[count++] = functions[i].name;
-    while (count > 0) sb_appendf(path, "%s -> ", names[--count]);
-    if (sb_append(path, call) == 0) return path;
+    while (ok && count > 0) ok = sb_appendf(path, "%s -> ", names[--count]) == 0;
+    if (ok && sb_append(path, call) == 0) return path;
     sb_free(path, NULL);
     return NULL;
 }
@@ -359,13 +360,6 @@ static bool _uses_mutex(const Walk *w, const CallSite *site)
            _holds_mutex(w->scan, w->function, site->call->data.call.args.nodes[0]);
 }
 
-static bool _matches(const char *pattern, const char *name)
-{
-    size_t length = strlen(pattern);
-    return pattern[length - 1] == '*' ? strncmp(name, pattern, length - 1) == 0
-                                      : strcmp(name, pattern) == 0;
-}
-
 static void _report_unsafe(Walk *w, const CallSite *site, const char *name, const char *advice)
 {
     char description[256];
@@ -384,7 +378,7 @@ static void _check_api(Walk *w, const CallSite *site)
         return;
     }
     for (size_t i = 0; i < COUNT_OF(_calls); i++) {
-        if (!_matches(_calls[i].name, site->api)) continue;
+        if (!matches_name(_calls[i].name, site->api)) continue;
         if (!_calls[i].slow) {
             _report_unsafe(w, site, site->api, _calls[i].advice);
             return;
@@ -396,7 +390,7 @@ static void _check_api(Walk *w, const CallSite *site)
     }
     for (size_t i = 0; i < COUNT_OF(_allowed_without_wait); i++) {
         if (strcmp(site->api, _allowed_without_wait[i].name) != 0 ||
-            !is_nonzero_argument(w->function, site->call, _allowed_without_wait[i].timeout)) continue;
+            !waits(w->scan->index, w->function, site, _allowed_without_wait[i].timeout)) continue;
         snprintf(description, sizeof(description), "%s() must not wait in an interrupt", site->api);
         _report(w, site, "isr_unsafe_call", PATTERN_CRITICAL, description, "Use a timeout of 0.");
     }
@@ -406,6 +400,27 @@ static bool _is_return(const char *word, bool is_call)
 {
     (void)is_call;
     return strcmp(word, "return") == 0;
+}
+
+static bool _is_if(const char *word, bool is_call)
+{
+    (void)is_call;
+    return strcmp(word, "if") == 0;
+}
+
+static bool _is_do(const char *word, bool is_call)
+{
+    (void)is_call;
+    return strcmp(word, "do") == 0;
+}
+
+/* #define TASK_ONLY() if (xPortInIsrContext()) return
+ * #define IF_TASK if (!xPortInIsrContext()), which guards what follows it */
+static bool _guards_the_rest(const FileIndex *index, const char *macro)
+{
+    return macro_has_word(index, macro, is_context_word) &&
+           (macro_has_word(index, macro, _is_return) ||
+            (macro_has_word(index, macro, _is_if) && !macro_has_word(index, macro, _is_do)));
 }
 
 static void _check_call(Walk *w, const CioptNode *node)
@@ -421,9 +436,8 @@ static void _check_call(Walk *w, const CioptNode *node)
         _report_unsafe(w, &site, site.api, ADVICE_TASK);
     else if (site.api)
         _check_api(w, &site);
-    /* #define TASK_ONLY() if (xPortInIsrContext()) return */
-    if (site.is_macro && macro_has_word(w->scan->index, site.name, is_context_word) &&
-        macro_has_word(w->scan->index, site.name, _is_return)) w->stopped = true;
+    if (site.is_macro && _guards_the_rest(w->scan->index, node->type == CIOPT_NODE_CALL
+            ? node->data.call.name : node->data.identifier.name)) w->stopped = true;
 }
 
 /* =========================================================================
@@ -508,7 +522,8 @@ static void _walk(CioptNode *node, void *ctx)
             _walk_block(w, &node->data.block.stmts);
             return;
         case CIOPT_NODE_IF:
-            _walk_choice(w, node->data.if_stmt.condition, node->data.if_stmt.then_body,
+            _walk_choice(w, node->data.if_stmt.condition,
+                         node->data.if_stmt.then_is_off ? NULL : node->data.if_stmt.then_body,
                          node->data.if_stmt.else_body);
             return;
         case CIOPT_NODE_TERNARY:

@@ -61,13 +61,12 @@ static bool _leaves(const FileIndex *index, const bool *leaves, const CallSite *
     return _is_exit(name, true) || (site->is_macro && macro_has_word(index, site->name, _is_exit));
 }
 
-static bool _can_block(const CriticalWalk *w, const CallSite *site)
+static bool _can_block(CriticalWalk *w, const CallSite *site)
 {
     for (size_t i = 0; site->api && i < COUNT_OF(_blocking); i++)
         if (strcmp(site->api, _blocking[i].name) == 0)
             return _blocking[i].timeout == ALWAYS ||
-                   is_nonzero_argument(&w->index->functions[w->function], site->call,
-                                       _blocking[i].timeout);
+                   waits(w->index, &w->index->functions[w->function], site, _blocking[i].timeout);
     return false;
 }
 
@@ -155,7 +154,8 @@ static void _walk(CioptNode *node, void *ctx)
             _walk_block(w, &node->data.block.stmts);
             return;
         case CIOPT_NODE_IF:
-            _walk_choice(w, node->data.if_stmt.condition, node->data.if_stmt.then_body,
+            _walk_choice(w, node->data.if_stmt.condition,
+                         node->data.if_stmt.then_is_off ? NULL : node->data.if_stmt.then_body,
                          node->data.if_stmt.else_body);
             return;
         case CIOPT_NODE_TERNARY:
@@ -186,20 +186,68 @@ static void _walk(CioptNode *node, void *ctx)
     ciopt_node_visit_children(node, _walk, w);
 }
 
-/* Mark every function that ends a critical section, itself or through others.
- * A name stands for all its definitions, because a call may mean any. */
-static void _find_leaving(const FileIndex *index, bool *leaves)
+typedef struct {
+    int caller;
+    int next;                   /* the next call to the same function, or -1 */
+} Caller;
+
+/* The functions that end a critical section, themselves or through others. A
+ * name stands for all its definitions, because a call may mean any. */
+typedef struct {
+    bool *leaves;
+    int *queue;                 /* those found, to look at their callers */
+    size_t found;
+    int *last_caller;           /* per function: into callers, or -1 */
+    Caller *callers;
+} LeavingSearch;
+
+static void _mark_leaving(LeavingSearch *search, int function)
 {
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (size_t i = 0; i < index->count; i++) {
-            const EmbeddedFunction *function = &index->functions[i];
-            int name = find_function(index, function->name);
-            for (size_t c = 0; !leaves[name] && c < function->call_count; c++)
-                if (_leaves(index, leaves, &index->calls[function->first_call + c]))
-                    leaves[name] = changed = true;
+    if (search->leaves[function]) return;
+    search->leaves[function] = true;
+    search->queue[search->found++] = function;
+}
+
+static void _search_leaving(const FileIndex *index, LeavingSearch *search)
+{
+    int count = 0;
+    for (size_t i = 0; i < index->count; i++) search->last_caller[i] = -1;
+    for (size_t i = 0; i < index->count; i++) {
+        const EmbeddedFunction *function = &index->functions[i];
+        int name = find_function(index, function->name);
+        for (size_t c = 0; c < function->call_count; c++) {
+            const CallSite *site = &index->calls[function->first_call + c];
+            if (site->target >= 0) {
+                search->callers[count] = (Caller){ name, search->last_caller[site->target] };
+                search->last_caller[site->target] = count++;
+            } else if (_leaves(index, search->leaves, site)) {
+                _mark_leaving(search, name);
+            }
         }
     }
+    for (size_t i = 0; i < search->found; i++)
+        for (int c = search->last_caller[search->queue[i]]; c >= 0; c = search->callers[c].next)
+            _mark_leaving(search, search->callers[c].caller);
+}
+
+/* Per function, or NULL if out of memory. */
+static bool *_find_leaving(const FileIndex *index)
+{
+    LeavingSearch search = { 0 };
+    search.leaves = (bool *)calloc(index->count, sizeof(bool));
+    search.queue = (int *)malloc(index->count * sizeof(int));
+    search.last_caller = (int *)malloc(index->count * sizeof(int));
+    search.callers = (Caller *)malloc((index->call_count + 1) * sizeof(Caller));
+    if (search.leaves && search.queue && search.last_caller && search.callers) {
+        _search_leaving(index, &search);
+    } else {
+        free(search.leaves);
+        search.leaves = NULL;
+    }
+    free(search.queue);
+    free(search.last_caller);
+    free(search.callers);
+    return search.leaves;
 }
 
 void check_critical_sections(FileIndex *index)
@@ -207,9 +255,8 @@ void check_critical_sections(FileIndex *index)
     bool any = false;
     for (size_t i = 0; !any && i < index->call_count; i++) any = _enters(index, &index->calls[i]);
     if (!any) return;
-    bool *leaves = (bool *)calloc(index->count, sizeof(bool));
+    bool *leaves = _find_leaving(index);
     if (!leaves) { index->failed = true; return; }
-    _find_leaving(index, leaves);
     for (size_t i = 0; i < index->count; i++) {
         CriticalWalk walk = { index, i, leaves, false, 0 };
         CioptNode *body = index->functions[i].node->data.func_def.body;

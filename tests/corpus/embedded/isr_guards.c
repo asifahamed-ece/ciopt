@@ -28,6 +28,7 @@ static void send_variable(int x)
 }
 static bool running_in_handler(void) { return (SCB->ICSR & SCB_ICSR_VECTACTIVE_Msk) != 0; }
 static void send_helper(int x) { if (!running_in_handler()) xQueueSend(q, &x, 0); }
+static void give(void) { if (xPortCanYield()) xSemaphoreGive(s); else xSemaphoreGiveFromISR(s, &w); }
 static void send_ternary(int x) { k_is_in_isr() ? xQueueSendFromISR(q, &x, 0) : xQueueSend(q, &x, 0); }
 static void send_and(int x) { if (x && !xPortInIsrContext() && xQueueSend(q, &x, 0)) x++; }
 static void called_guarded(void) { vTaskDelay(1); }
@@ -55,10 +56,12 @@ static void words(void)
     if (!fromIRQ) vTaskDelay(1);
     if (!from_interrupt) vTaskDelay(1);
     if (!isr) vTaskDelay(1);
+    if (xPortCanYield()) vTaskDelay(1);
+    if (uxInterruptNesting == 0) vTaskDelay(1);
 }
 void EXTI1_IRQHandler(void)
 {
-    words();
+    words(); give();
     send_guarded(1); send_return(1); send_nested(1); send_variable(1);
     send_helper(1); send_ternary(1); send_and(1); send_parameter(1, true);
     if (!xPortInIsrContext()) called_guarded();

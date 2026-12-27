@@ -13,7 +13,7 @@ void TIM3_IRQHandler(void)
     osMessageQueuePut(q, &m, 0, portMAX_DELAY); // RULE isr_unsafe_call
     osMessageQueuePut(q, &m, 0, 0U);
     osMessageQueuePut(q, &m, 0, NO_WAIT);
-    osMessageQueuePut(q, &m, 0, PAUSE);
+    osMessageQueuePut(q, &m, 0, PAUSE); // RULE isr_unsafe_call
     osMessageQueuePut(q, &m, 0, timeout);
     osSemaphoreAcquire(s, (uint32_t)0);
     osThreadFlagsSet(t, 1);
