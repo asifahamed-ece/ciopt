@@ -66,6 +66,7 @@ AnalysisReport *analysis_report_create(void)
     ar->timestamp = strdup(ts);
     ar->ciopt_version = strdup(CIOPT_VERSION);
     ar->analysis_duration_ms = 0.0;
+    ar->complexity_threshold = COMPLEXITY_O_N_SQUARED;
     return ar;
 }
 
@@ -164,6 +165,13 @@ Severity determine_severity(FunctionReport *func, AnalysisConfig *config)
     return severity;
 }
 
+bool function_exceeds_threshold(const FunctionReport *func, ComplexityClass threshold)
+{
+    if (!func || !func->complexity || func->complexity_hidden) return false;
+    ComplexityClass c = func->complexity->estimated_complexity;
+    return c != COMPLEXITY_UNKNOWN && complexity_class_compare(c, threshold) > 0;
+}
+
 bool analysis_exceeds_threshold(const AnalysisReport *ar, ComplexityClass threshold)
 {
     if (!ar) return false;
@@ -171,10 +179,7 @@ bool analysis_exceeds_threshold(const AnalysisReport *ar, ComplexityClass thresh
         for (size_t i = 0; i < ar->files[f]->functions_count; i++) {
             const FunctionReport *func = ar->files[f]->functions[i];
             if (func->severity == SEVERITY_CRITICAL) return true;
-            if (func->complexity && !func->complexity_hidden &&
-                func->complexity->estimated_complexity != COMPLEXITY_UNKNOWN &&
-                complexity_class_compare(func->complexity->estimated_complexity, threshold) > 0)
-                return true;
+            if (function_exceeds_threshold(func, threshold)) return true;
         }
     }
     return false;

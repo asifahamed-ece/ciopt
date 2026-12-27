@@ -186,6 +186,7 @@ static bool _start_run(Run *run, AnalysisConfig *config)
     run->report = analysis_report_create();
     run->seen = hashmap_create(0);
     if (run->config && run->report && run->seen) {
+        run->report->complexity_threshold = run->config->complexity_warning_threshold;
         baseline_rewind(run->config->baseline);
         return true;
     }

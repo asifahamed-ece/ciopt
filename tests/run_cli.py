@@ -314,6 +314,40 @@ with tempfile.TemporaryDirectory() as tmp:
           not report["files"][0]["functions"][0]["anti_patterns"], report)
     write("project/src/a b%.c", PROJECT)
 
+    # exceeds_threshold in JSON agrees with the threshold, baseline and exit code
+    cube_src = "int cube(int n){int s=0;" + "".join(
+        f"for(int {v}=0;{v}<n;{v}++)" for v in "ijk") + "s++;return s;}\n"
+    collatz_src = "int f(long n){int s=0; while(n!=1){ n=(n%2)?3*n+1:n/2; s++; } return s;}\n"
+    for name, source, threshold, want, code in (
+            ("linear at limit", LINEAR, "O(n^2)", False, 0),
+            ("linear at own class", LINEAR, "O(n)", False, 0),
+            ("quadratic at limit", QUADRATIC, "O(n^2)", False, 0),
+            ("quadratic over", QUADRATIC, "O(n)", True, 2),
+            ("cubic default", cube_src, None, True, 2),
+            ("unknown", collatz_src, "O(1)", False, 0)):
+        args = ["-f", "json"] + (["--threshold", threshold] if threshold else [])
+        got = run(write(f"exceeds-{name}.c", source), *args)
+        report = json.loads(got.stdout)
+        funcs = [fn for f in report["files"] for fn in f["functions"]]
+        check(f"exceeds_threshold: {name}",
+              bool(funcs) and all(fn.get("exceeds_threshold") is want for fn in funcs)
+              and got.returncode == code,
+              f"got {[fn.get('exceeds_threshold') for fn in funcs]} exit {got.returncode}")
+    got = run(rec, "--threshold", "O(n)", "-f", "json")
+    check("exceeds_threshold: recursive over threshold is true",
+          json.loads(got.stdout)["files"][0]["functions"][0]["exceeds_threshold"] is True
+          and got.returncode == 2, got.stdout[:300])
+    got = run(rec, "--threshold", "O(n)", "--baseline", rec_base, "-f", "json")
+    report = json.loads(got.stdout)
+    check("exceeds_threshold: hidden complexity is false",
+          report["files"][0]["functions"][0]["exceeds_threshold"] is False
+          and got.returncode == 0, report)
+    got = run(linear, quadratic, "--threshold", "O(n)", "-f", "json")
+    report = json.loads(got.stdout)
+    flags = [fn["exceeds_threshold"] for f in report["files"] for fn in f["functions"]]
+    check("exceeds_threshold: every function in every file", flags == [False, True] and
+          got.returncode == 2, flags)
+
     # Code that used to crash the analyzer
     loops = "for(int i=0;i<n;i++)"
     for name, text in {

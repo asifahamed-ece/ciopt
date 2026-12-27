@@ -71,7 +71,8 @@ static const char *_severity_name(Severity severity)
     }
 }
 
-static void _render_function(StringBuilder *sb, const FunctionReport *func)
+static void _render_function(StringBuilder *sb, const FunctionReport *func,
+                             ComplexityClass threshold)
 {
     const char *in = "          ";
     sb_append(sb, "        {\n");
@@ -134,6 +135,8 @@ static void _render_function(StringBuilder *sb, const FunctionReport *func)
     }
     sb_append(sb, "],\n");
 
+    sb_appendf(sb, "%s\"exceeds_threshold\": %s,\n", in,
+               function_exceeds_threshold(func, threshold) ? "true" : "false");
     sb_append(sb, in); _json_string(sb, "severity", _severity_name(func->severity), "\n");
     sb_append(sb, "        }");
 }
@@ -172,7 +175,7 @@ char *render_json(AnalysisReport *report)
         sb_append(sb, "],\n      \"functions\": [\n");
         for (size_t i = 0; i < fr->functions_count; i++) {
             if (i) sb_append(sb, ",\n");
-            _render_function(sb, fr->functions[i]);
+            _render_function(sb, fr->functions[i], report->complexity_threshold);
         }
         sb_append(sb, "\n      ]\n    }");
     }

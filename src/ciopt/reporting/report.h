@@ -64,6 +64,7 @@ typedef struct {
     char *timestamp;
     double analysis_duration_ms;
     char *ciopt_version;
+    ComplexityClass complexity_threshold; /* threshold that decides exceeds_threshold */
     char **unparsed_paths;          /* given paths where nothing could be parsed */
     size_t unparsed_paths_count;
 } AnalysisReport;
@@ -100,6 +101,10 @@ int file_report_add_error(FileReport *fr, const char *error);
 
 /* Compute severity for a function report */
 Severity determine_severity(FunctionReport *func, AnalysisConfig *config);
+
+/* True if the complexity is known, not hidden by the baseline, and strictly
+ * worse than threshold. */
+bool function_exceeds_threshold(const FunctionReport *func, ComplexityClass threshold);
 
 /* True if any function is strictly worse than threshold, or is critical. */
 bool analysis_exceeds_threshold(const AnalysisReport *ar, ComplexityClass threshold);
