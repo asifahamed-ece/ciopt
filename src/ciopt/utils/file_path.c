@@ -47,7 +47,7 @@ static char *_copy(const char *text, size_t length)
 
 #ifdef _WIN32
 
-static HANDLE _open(const char *path)
+static HANDLE _open_handle(const char *path)
 {
     return CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
@@ -56,7 +56,7 @@ static HANDLE _open(const char *path)
 static FileInfo _file_info(const char *path)
 {
     FileInfo info = { false, false, "" };
-    HANDLE file = _open(path);
+    HANDLE file = _open_handle(path);
     if (file == INVALID_HANDLE_VALUE) return info;
     BY_HANDLE_FILE_INFORMATION data;
     if (GetFileInformationByHandle(file, &data)) {
@@ -85,7 +85,7 @@ static char *_without_prefix(char *path)
 
 char *path_canonical(const char *path)
 {
-    HANDLE file = _open(path);
+    HANDLE file = _open_handle(path);
     if (file == INVALID_HANDLE_VALUE) return NULL;
     char *result = NULL;
     DWORD size = GetFinalPathNameByHandleA(file, NULL, 0, FILE_NAME_NORMALIZED);

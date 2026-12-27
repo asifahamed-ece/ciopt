@@ -89,7 +89,7 @@ static bool _is_param(const CioptMacro *macro, const char *name)
 }
 
 /* The call or the other name that a macro stands for, or NULL. */
-static const CioptNode *_expand(FileIndex *index, const CioptMacro *macro)
+static const CioptNode *_expand_macro(FileIndex *index, const CioptMacro *macro)
 {
     CioptNode *tree = (CioptNode *)hashmap_get(index->expansions, macro->name);
     if (!tree) {
@@ -134,7 +134,7 @@ CallSite resolve_call(FileIndex *index, const EmbeddedFunction *function, const 
             return site;
         }
         site.is_macro = true;
-        const CioptNode *body = _expand(index, macro);
+        const CioptNode *body = _expand_macro(index, macro);
         if (!body) return site;
         if (body->type == CIOPT_NODE_CALL) {
             is_call = true;
@@ -153,7 +153,7 @@ static const CioptNode *_timeout(FileIndex *index, const EmbeddedFunction *funct
     if (!plain || plain->type != CIOPT_NODE_IDENTIFIER || is_local(function, plain->data.identifier.name))
         return node;
     const CioptMacro *macro = ciopt_find_macro(index->program, plain->data.identifier.name);
-    const CioptNode *body = macro ? _expand(index, macro) : NULL;
+    const CioptNode *body = macro ? _expand_macro(index, macro) : NULL;
     return body ? body : node;
 }
 
