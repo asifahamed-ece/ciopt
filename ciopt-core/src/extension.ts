@@ -27,6 +27,8 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.workspace.onDidSaveTextDocument(document => {
             if (shouldAnalyzeOnSave(document)) {
                 void analyzeQuietly(context, document);
+            } else {
+                findings.delete(document.uri);
             }
         }),
         vscode.workspace.onDidCloseTextDocument(document => findings.delete(document.uri)),
