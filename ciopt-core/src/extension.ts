@@ -87,6 +87,7 @@ async function analyzeQuietly(context: vscode.ExtensionContext, document: vscode
 /** Runs the engine and shows its findings. Resolves with nothing if the run was stopped. */
 async function analyze(context: vscode.ExtensionContext, document: vscode.TextDocument, quiet: boolean, token?: vscode.CancellationToken): Promise<Report | undefined> {
     const key = document.uri.toString();
+    const version = document.version;
     for (const [otherKey, other] of runs) {
         // Only the latest request for a file matters, and there is only one report panel
         if (otherKey === key || (!quiet && !other.quiet)) {
@@ -103,7 +104,9 @@ async function analyze(context: vscode.ExtensionContext, document: vscode.TextDo
             return undefined;
         }
         if (!document.isClosed) {
-            if (shouldShowFindings(document, report)) {
+            if (document.version !== version) {
+                findings.delete(document.uri);
+            } else if (shouldShowFindings(document, report)) {
                 findings.set(document.uri, findingsOf(report).map(finding => toDiagnostic(finding, document)));
             } else {
                 findings.delete(document.uri);
