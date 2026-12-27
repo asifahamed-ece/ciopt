@@ -226,6 +226,19 @@ with tempfile.TemporaryDirectory() as tmp:
     for rule in ("strcat_in_loop", "strlen_in_loop_condition", "isr_unsafe_call", "isr_mutex",
                  "isr_slow_call", "blocking_in_critical", "task_returns", "unreachable"):
         accepts(rule, f"disable = {rule}\n", 0, linear)
+    TICK = "void board_tick(void)\n{\nmy_log(1);\nxQueueSend(q, 0, 0);\n}\n"
+    HANDLER = "void EXTI0_IRQHandler(void)\n{\nmy_log(1);\nxQueueSend(q, 0, 0);"
+    config("isr_handlers = other, board_tick\n")
+    check("isr_handlers", reported(TICK) == [] and reported(TICK, "--config", conf) == [4])
+    config("isr_unsafe_calls = my_log\n")
+    check("isr_unsafe_calls", reported(HANDLER + "\n}\n") == [4] and
+          reported(HANDLER + "\n}\n", "--config", conf) == [3, 4] and
+          reported(TICK, "--config", conf) == [])
+    check("isr_unsafe_calls names a macro",
+          reported("#define my_log(x) ((x)++)\n" + HANDLER + "\n}\n", "--config", conf) == [4, 5])
+    silences("interrupt finding", HANDLER + " // ciopt-ignore: isr-unsafe-call\n}\n", [])
+    silences("other interrupt rule", HANDLER + " // ciopt-ignore: isr-slow-call\n}\n", [4])
+
     config("disable = unreachable\n")
     check("disable unreachable code", reported(D + "n++;\n}\n") == [4] and
           reported(D + "n++;\n}\n", "--config", conf) == [])

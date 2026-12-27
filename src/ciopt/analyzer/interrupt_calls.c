@@ -7,93 +7,112 @@
 
 #define MAX_TWINS 8
 #define MAX_PATH_NAMES 10
+#define MAX_HANDLE_NAME 256
 
 /* =========================================================================
  * Calls that do not belong in an interrupt
  * ========================================================================= */
 
-typedef struct {
-    const char *name;
-    const char *replacement;
-} Counterpart;
-
-static const Counterpart _counterparts[] = {
-    { "xQueueSend", "xQueueSendFromISR" },
-    { "xQueueSendToBack", "xQueueSendToBackFromISR" },
-    { "xQueueSendToFront", "xQueueSendToFrontFromISR" },
-    { "xQueueOverwrite", "xQueueOverwriteFromISR" },
-    { "xQueueReceive", "xQueueReceiveFromISR" },
-    { "xQueuePeek", "xQueuePeekFromISR" },
-    { "xQueueSelectFromSet", "xQueueSelectFromSetFromISR" },
-    { "uxQueueMessagesWaiting", "uxQueueMessagesWaitingFromISR" },
-    { "xSemaphoreGive", "xSemaphoreGiveFromISR" },
-    { "xSemaphoreTake", "xSemaphoreTakeFromISR" },
-    { "uxSemaphoreGetCount", "uxSemaphoreGetCountFromISR" },
-    { "xTaskNotify", "xTaskNotifyFromISR" },
-    { "xTaskNotifyIndexed", "xTaskNotifyIndexedFromISR" },
-    { "xTaskNotifyGive", "vTaskNotifyGiveFromISR" },
-    { "xTaskNotifyGiveIndexed", "vTaskNotifyGiveIndexedFromISR" },
-    { "xTaskNotifyAndQuery", "xTaskNotifyAndQueryFromISR" },
-    { "xTaskNotifyAndQueryIndexed", "xTaskNotifyAndQueryIndexedFromISR" },
-    { "xEventGroupSetBits", "xEventGroupSetBitsFromISR" },
-    { "xEventGroupClearBits", "xEventGroupClearBitsFromISR" },
-    { "xEventGroupGetBits", "xEventGroupGetBitsFromISR" },
-    { "xTimerStart", "xTimerStartFromISR" },
-    { "xTimerStop", "xTimerStopFromISR" },
-    { "xTimerReset", "xTimerResetFromISR" },
-    { "xTimerChangePeriod", "xTimerChangePeriodFromISR" },
-    { "xTimerPendFunctionCall", "xTimerPendFunctionCallFromISR" },
-    { "xStreamBufferSend", "xStreamBufferSendFromISR" },
-    { "xStreamBufferReceive", "xStreamBufferReceiveFromISR" },
-    { "xMessageBufferSend", "xMessageBufferSendFromISR" },
-    { "xMessageBufferReceive", "xMessageBufferReceiveFromISR" },
-    { "vTaskResume", "xTaskResumeFromISR" },
-};
-
 #define ADVICE_WAIT "Wake a task from the interrupt and wait there instead."
 #define ADVICE_TASK "Wake a task from the interrupt and make this call there."
 #define ADVICE_CREATE "Create it in a task, or before the scheduler starts."
+#define ADVICE_LATER "Set a flag or start a timer, and wait outside the interrupt."
+#define ADVICE_PRINT "Print outside the interrupt."
+#define ADVICE_BUFFER "Use a buffer allocated beforehand."
+#define ADVICE_FREE "Free the memory outside the interrupt."
+#define STALLS "keeps everything else waiting"
+#define PRINTS "slow, and may wait for a lock"
+#define USES_HEAP "slow, and the heap may be in use"
 
-typedef struct {
+/* A name that ends in * stands for all names that begin like it. */
+static const struct {
     const char *name;
-    bool is_prefix;
+    const char *slow;           /* why it is slow, or NULL if it is forbidden */
     const char *advice;
-} ForbiddenCall;
-
-static const ForbiddenCall _forbidden[] = {
-    { "vTaskDelay", false, ADVICE_WAIT },
-    { "vTaskDelayUntil", false, ADVICE_WAIT },
-    { "xTaskDelayUntil", false, ADVICE_WAIT },
-    { "xTaskAbortDelay", false, ADVICE_TASK },
-    { "ulTaskNotifyTake", false, ADVICE_WAIT },
-    { "ulTaskNotifyTakeIndexed", false, ADVICE_WAIT },
-    { "xTaskNotifyWait", false, ADVICE_WAIT },
-    { "xTaskNotifyWaitIndexed", false, ADVICE_WAIT },
-    { "xEventGroupWaitBits", false, ADVICE_WAIT },
-    { "xEventGroupSync", false, ADVICE_WAIT },
-    { "vTaskSuspend", false, ADVICE_TASK },
-    { "vTaskSuspendAll", false, "Use taskENTER_CRITICAL_FROM_ISR() to protect shared data." },
-    { "xTaskResumeAll", false, "Use taskEXIT_CRITICAL_FROM_ISR() to end a critical section." },
-    { "vTaskDelete", false, ADVICE_TASK },
-    { "xQueueReset", false, ADVICE_TASK },
-    { "vTaskPrioritySet", false, ADVICE_TASK },
-    { "xTaskCreate", true, ADVICE_CREATE },
-    { "xQueueCreate", true, ADVICE_CREATE },
-    { "xSemaphoreCreate", true, ADVICE_CREATE },
-    { "xTimerCreate", true, ADVICE_CREATE },
-    { "xTimerDelete", false, ADVICE_TASK },
-    { "vQueueDelete", false, ADVICE_TASK },
-    { "vSemaphoreDelete", false, ADVICE_TASK },
-    { "vEventGroupDelete", false, ADVICE_TASK },
-    { "xStreamBufferReset", false, "Use xStreamBufferResetFromISR() (FreeRTOS 11 or later)." },
-    { "xMessageBufferReset", false, "Use xMessageBufferResetFromISR() (FreeRTOS 11 or later)." },
-    { "osDelay", false, ADVICE_WAIT },
-    { "osDelayUntil", false, ADVICE_WAIT },
-    { "osThreadFlagsWait", false, ADVICE_WAIT },
-    { "osTimerStart", false, ADVICE_TASK },
-    { "osTimerStop", false, ADVICE_TASK },
-    { "osThreadNew", false, ADVICE_CREATE },
-    { "osThreadYield", false, "Remove it: the scheduler runs when the interrupt ends." },
+} _calls[] = {
+    { "xQueueSend", NULL, "Use xQueueSendFromISR() instead." },
+    { "xQueueSendToBack", NULL, "Use xQueueSendToBackFromISR() instead." },
+    { "xQueueSendToFront", NULL, "Use xQueueSendToFrontFromISR() instead." },
+    { "xQueueOverwrite", NULL, "Use xQueueOverwriteFromISR() instead." },
+    { "xQueueReceive", NULL, "Use xQueueReceiveFromISR() instead." },
+    { "xQueuePeek", NULL, "Use xQueuePeekFromISR() instead." },
+    { "xQueueSelectFromSet", NULL, "Use xQueueSelectFromSetFromISR() instead." },
+    { "uxQueueMessagesWaiting", NULL, "Use uxQueueMessagesWaitingFromISR() instead." },
+    { "xSemaphoreGive", NULL, "Use xSemaphoreGiveFromISR() instead." },
+    { "xSemaphoreTake", NULL, "Use xSemaphoreTakeFromISR() instead." },
+    { "uxSemaphoreGetCount", NULL, "Use uxSemaphoreGetCountFromISR() instead." },
+    { "xTaskNotify", NULL, "Use xTaskNotifyFromISR() instead." },
+    { "xTaskNotifyIndexed", NULL, "Use xTaskNotifyIndexedFromISR() instead." },
+    { "xTaskNotifyGive", NULL, "Use vTaskNotifyGiveFromISR() instead." },
+    { "xTaskNotifyGiveIndexed", NULL, "Use vTaskNotifyGiveIndexedFromISR() instead." },
+    { "xTaskNotifyAndQuery", NULL, "Use xTaskNotifyAndQueryFromISR() instead." },
+    { "xTaskNotifyAndQueryIndexed", NULL, "Use xTaskNotifyAndQueryIndexedFromISR() instead." },
+    { "xEventGroupSetBits", NULL, "Use xEventGroupSetBitsFromISR() instead." },
+    { "xEventGroupClearBits", NULL, "Use xEventGroupClearBitsFromISR() instead." },
+    { "xEventGroupGetBits", NULL, "Use xEventGroupGetBitsFromISR() instead." },
+    { "xTimerStart", NULL, "Use xTimerStartFromISR() instead." },
+    { "xTimerStop", NULL, "Use xTimerStopFromISR() instead." },
+    { "xTimerReset", NULL, "Use xTimerResetFromISR() instead." },
+    { "xTimerChangePeriod", NULL, "Use xTimerChangePeriodFromISR() instead." },
+    { "xTimerPendFunctionCall", NULL, "Use xTimerPendFunctionCallFromISR() instead." },
+    { "xStreamBufferSend", NULL, "Use xStreamBufferSendFromISR() instead." },
+    { "xStreamBufferReceive", NULL, "Use xStreamBufferReceiveFromISR() instead." },
+    { "xMessageBufferSend", NULL, "Use xMessageBufferSendFromISR() instead." },
+    { "xMessageBufferReceive", NULL, "Use xMessageBufferReceiveFromISR() instead." },
+    { "vTaskResume", NULL, "Use xTaskResumeFromISR() instead." },
+    { "vTaskDelay", NULL, ADVICE_WAIT },
+    { "vTaskDelayUntil", NULL, ADVICE_WAIT },
+    { "xTaskDelayUntil", NULL, ADVICE_WAIT },
+    { "xTaskAbortDelay", NULL, ADVICE_TASK },
+    { "ulTaskNotifyTake", NULL, ADVICE_WAIT },
+    { "ulTaskNotifyTakeIndexed", NULL, ADVICE_WAIT },
+    { "xTaskNotifyWait", NULL, ADVICE_WAIT },
+    { "xTaskNotifyWaitIndexed", NULL, ADVICE_WAIT },
+    { "xEventGroupWaitBits", NULL, ADVICE_WAIT },
+    { "xEventGroupSync", NULL, ADVICE_WAIT },
+    { "vTaskSuspend", NULL, ADVICE_TASK },
+    { "vTaskSuspendAll", NULL, "Use taskENTER_CRITICAL_FROM_ISR() to protect shared data." },
+    { "xTaskResumeAll", NULL, "Use taskEXIT_CRITICAL_FROM_ISR() to end a critical section." },
+    { "vTaskDelete", NULL, ADVICE_TASK },
+    { "xQueueReset", NULL, ADVICE_TASK },
+    { "vTaskPrioritySet", NULL, ADVICE_TASK },
+    { "xTaskCreate*", NULL, ADVICE_CREATE },
+    { "xQueueCreate*", NULL, ADVICE_CREATE },
+    { "xSemaphoreCreate*", NULL, ADVICE_CREATE },
+    { "xTimerCreate*", NULL, ADVICE_CREATE },
+    { "xTimerDelete", NULL, ADVICE_TASK },
+    { "vQueueDelete", NULL, ADVICE_TASK },
+    { "vSemaphoreDelete", NULL, ADVICE_TASK },
+    { "vEventGroupDelete", NULL, ADVICE_TASK },
+    { "xStreamBufferReset", NULL, "Use xStreamBufferResetFromISR() (FreeRTOS 11 or later)." },
+    { "xMessageBufferReset", NULL, "Use xMessageBufferResetFromISR() (FreeRTOS 11 or later)." },
+    { "osDelay", NULL, ADVICE_WAIT },
+    { "osDelayUntil", NULL, ADVICE_WAIT },
+    { "osThreadFlagsWait", NULL, ADVICE_WAIT },
+    { "osTimerStart", NULL, ADVICE_TASK },
+    { "osTimerStop", NULL, ADVICE_TASK },
+    { "osThreadNew", NULL, ADVICE_CREATE },
+    { "osThreadYield", NULL, "Remove it: the scheduler runs when the interrupt ends." },
+    { "HAL_Delay", "hangs if the tick interrupt cannot preempt this one", ADVICE_LATER },
+    { "delay", STALLS, ADVICE_LATER },
+    { "sleep_ms", STALLS, ADVICE_LATER },
+    { "sleep_us", STALLS, ADVICE_LATER },
+    { "printf", PRINTS, ADVICE_PRINT },
+    { "fprintf", PRINTS, ADVICE_PRINT },
+    { "vprintf", PRINTS, ADVICE_PRINT },
+    { "puts", PRINTS, ADVICE_PRINT },
+    { "putchar", PRINTS, ADVICE_PRINT },
+    { "malloc", USES_HEAP, ADVICE_BUFFER },
+    { "calloc", USES_HEAP, ADVICE_BUFFER },
+    { "realloc", USES_HEAP, ADVICE_BUFFER },
+    { "pvPortMalloc", USES_HEAP, ADVICE_BUFFER },
+    { "free", USES_HEAP, ADVICE_FREE },
+    { "vPortFree", USES_HEAP, ADVICE_FREE },
+    { "ESP_LOGE", PRINTS, "Use ESP_EARLY_LOGE(), or log from a task." },
+    { "ESP_LOGW", PRINTS, "Use ESP_EARLY_LOGW(), or log from a task." },
+    { "ESP_LOGI", PRINTS, "Use ESP_EARLY_LOGI(), or log from a task." },
+    { "ESP_LOGD", PRINTS, "Use ESP_EARLY_LOGD(), or log from a task." },
+    { "ESP_LOGV", PRINTS, "Use ESP_EARLY_LOGV(), or log from a task." },
 };
 
 /* CMSIS-RTOS2 allows these with a timeout of 0. */
@@ -102,33 +121,6 @@ static const struct { const char *name; size_t timeout; } _allowed_without_wait[
     { "osMessageQueuePut", 3 },
     { "osMessageQueueGet", 3 },
     { "osEventFlagsWait", 3 },
-};
-
-static const struct { const char *name; const char *problem; const char *advice; } _slow[] = {
-    { "HAL_Delay", "hangs if the tick interrupt cannot preempt this one",
-      "Set a flag or start a timer, and wait outside the interrupt." },
-    { "delay", "keeps everything else waiting",
-      "Set a flag or start a timer, and wait outside the interrupt." },
-    { "sleep_ms", "keeps everything else waiting",
-      "Set a flag or start a timer, and wait outside the interrupt." },
-    { "sleep_us", "keeps everything else waiting",
-      "Set a flag or start a timer, and wait outside the interrupt." },
-    { "printf", "slow, and may wait for a lock", "Print outside the interrupt." },
-    { "fprintf", "slow, and may wait for a lock", "Print outside the interrupt." },
-    { "vprintf", "slow, and may wait for a lock", "Print outside the interrupt." },
-    { "puts", "slow, and may wait for a lock", "Print outside the interrupt." },
-    { "putchar", "slow, and may wait for a lock", "Print outside the interrupt." },
-    { "malloc", "slow, and the heap may be in use", "Use a buffer allocated beforehand." },
-    { "calloc", "slow, and the heap may be in use", "Use a buffer allocated beforehand." },
-    { "realloc", "slow, and the heap may be in use", "Use a buffer allocated beforehand." },
-    { "pvPortMalloc", "slow, and the heap may be in use", "Use a buffer allocated beforehand." },
-    { "free", "slow, and the heap may be in use", "Free the memory outside the interrupt." },
-    { "vPortFree", "slow, and the heap may be in use", "Free the memory outside the interrupt." },
-    { "ESP_LOGE", "slow, and may wait for a lock", "Use ESP_EARLY_LOGE(), or log from a task." },
-    { "ESP_LOGW", "slow, and may wait for a lock", "Use ESP_EARLY_LOGW(), or log from a task." },
-    { "ESP_LOGI", "slow, and may wait for a lock", "Use ESP_EARLY_LOGI(), or log from a task." },
-    { "ESP_LOGD", "slow, and may wait for a lock", "Use ESP_EARLY_LOGD(), or log from a task." },
-    { "ESP_LOGV", "slow, and may wait for a lock", "Use ESP_EARLY_LOGV(), or log from a task." },
 };
 
 /* =========================================================================
@@ -155,7 +147,6 @@ typedef struct {
     Scan *scan;
     int id;
     const EmbeddedFunction *function;
-    size_t next_call;
     bool stopped;               /* the rest may not run in an interrupt */
 } Walk;
 
@@ -213,15 +204,22 @@ typedef struct {
     const EmbeddedFunction *function;       /* NULL at file scope */
 } HandleSearch;
 
-/* lock, or dev.lock for both dev.lock and dev->lock. False for anything else. */
-static bool _write_handle_name(StringBuilder *name, const CioptNode *node)
+/* Write lock, or dev.lock for both dev.lock and dev->lock. False for anything
+ * else, and for names too long to keep. */
+static bool _write_handle_name(char *name, size_t size, const CioptNode *node)
 {
     node = without_casts(node);
-    if (node && node->type == CIOPT_NODE_IDENTIFIER)
-        return sb_append(name, node->data.identifier.name) == 0;
-    return node && node->type == CIOPT_NODE_MEMBER_ACCESS && node->data.member_access.member &&
-           _write_handle_name(name, node->data.member_access.object) &&
-           sb_appendf(name, ".%s", node->data.member_access.member) == 0;
+    int written = -1;
+    if (node && node->type == CIOPT_NODE_IDENTIFIER) {
+        written = snprintf(name, size, "%s", node->data.identifier.name);
+    } else if (node && node->type == CIOPT_NODE_MEMBER_ACCESS && node->data.member_access.member &&
+               _write_handle_name(name, size, node->data.member_access.object)) {
+        size_t used = strlen(name);
+        name += used;
+        size -= used;
+        written = snprintf(name, size, ".%s", node->data.member_access.member);
+    }
+    return written >= 0 && (size_t)written < size;
 }
 
 static size_t _handle_kind(const Scan *scan, const char *name)
@@ -231,27 +229,22 @@ static size_t _handle_kind(const Scan *scan, const char *name)
 
 static bool _holds_mutex(const Scan *scan, const EmbeddedFunction *function, const CioptNode *handle)
 {
-    StringBuilder *name = sb_create();
-    if (!name) { scan->index->failed = true; return false; }
-    bool found = false;
-    if (_write_handle_name(name, handle)) {
-        const char *text = sb_to_string(name);
-        const char *member = strrchr(text, '.');
-        found = _handle_kind(scan, text) == HANDLE_MUTEX &&
-                (member ? _handle_kind(scan, member) == HANDLE_MUTEX : !is_local(function, text));
-    }
-    sb_free(name, NULL);
-    return found;
+    char name[MAX_HANDLE_NAME];
+    if (!_write_handle_name(name, sizeof(name), handle) ||
+        _handle_kind(scan, name) != HANDLE_MUTEX) return false;
+    const char *member = strrchr(name, '.');
+    return member ? _handle_kind(scan, member) == HANDLE_MUTEX : !is_local(function, name);
 }
 
-static bool _creates_mutex(const CioptNode *node)
+static bool _creates_mutex(const FileIndex *index, const CioptNode *node)
 {
     static const char *const creators[] = {
         "xSemaphoreCreateMutex", "xSemaphoreCreateMutexStatic",
         "xSemaphoreCreateRecursiveMutex", "xSemaphoreCreateRecursiveMutexStatic",
     };
     return node && node->type == CIOPT_NODE_CALL &&
-           name_in(node->data.call.name, creators, COUNT_OF(creators));
+           name_in(node->data.call.name, creators, COUNT_OF(creators)) &&
+           !ciopt_find_macro(index->program, node->data.call.name);
 }
 
 static bool _is_null(const CioptNode *node)
@@ -274,23 +267,18 @@ static void _note_handle(const HandleSearch *search, const CioptNode *handle, co
     while (value && value->type == CIOPT_NODE_ASSIGNMENT)
         value = without_casts(value->data.assignment.value);
     if (_is_null(value) || !handle) return;
-    HandleKind kind = _creates_mutex(value) ? HANDLE_MUTEX : HANDLE_OTHER;
+    HandleKind kind = _creates_mutex(search->scan->index, value) ? HANDLE_MUTEX : HANDLE_OTHER;
     if (handle->type == CIOPT_NODE_VARIABLE_DECL) {
         _add_kind(search->scan, handle->data.var_decl.name, kind);
         return;
     }
-    StringBuilder *name = sb_create();
-    if (!name) { search->scan->index->failed = true; return; }
-    if (handle->type == CIOPT_NODE_MEMBER_ACCESS && handle->data.member_access.member) {
-        sb_appendf(name, ".%s", handle->data.member_access.member);
-        _add_kind(search->scan, sb_to_string(name), kind);
-        sb_clear(name);
-    }
-    bool is_own = handle->type == CIOPT_NODE_IDENTIFIER && search->function &&
-                  is_local(search->function, handle->data.identifier.name);
-    if (!is_own && _write_handle_name(name, handle))
-        _add_kind(search->scan, sb_to_string(name), kind);
-    sb_free(name, NULL);
+    char name[MAX_HANDLE_NAME];
+    if (handle->type == CIOPT_NODE_MEMBER_ACCESS && handle->data.member_access.member &&
+        snprintf(name, sizeof(name), ".%s", handle->data.member_access.member) > 0)
+        _add_kind(search->scan, name, kind);
+    if (handle->type == CIOPT_NODE_IDENTIFIER && search->function &&
+        is_local(search->function, handle->data.identifier.name)) return;
+    if (_write_handle_name(name, sizeof(name), handle)) _add_kind(search->scan, name, kind);
 }
 
 static void _collect_handles(CioptNode *node, void *ctx)
@@ -307,20 +295,17 @@ static void _collect_handles(CioptNode *node, void *ctx)
     ciopt_node_visit_children(node, _collect_handles, search);
 }
 
-static void _find_mutexes(Scan *scan, CioptNode *program)
+static void _find_mutexes(Scan *scan)
 {
     const FileIndex *index = scan->index;
-    bool any = false;
-    for (size_t i = 0; !any && i < index->call_count; i++) any = _creates_mutex(index->calls[i].node);
-    for (size_t i = 0; any && i < program->data.block.stmts.count; i++) {
-        CioptNode *node = program->data.block.stmts.nodes[i];
-        HandleSearch search = { scan, NULL };
-        if (node->type != CIOPT_NODE_FUNCTION_DEF) _collect_handles(node, &search);
-    }
-    for (size_t i = 0; any && i < index->count; i++) {
-        HandleSearch search = { scan, &index->functions[i] };
-        CioptNode *body = index->functions[i].node->data.func_def.body;
-        if (body) _collect_handles(body, &search);
+    const CioptNodeList *stmts = &index->program->data.block.stmts;
+    HandleSearch search = { scan, NULL };
+    for (size_t i = 0; i < stmts->count; i++)
+        if (stmts->nodes[i]->type != CIOPT_NODE_FUNCTION_DEF) _collect_handles(stmts->nodes[i], &search);
+    for (size_t i = 0; i < index->count; i++) {
+        search.function = &index->functions[i];
+        if (search.function->node->data.func_def.body)
+            _collect_handles(search.function->node->data.func_def.body, &search);
     }
 }
 
@@ -367,78 +352,78 @@ static bool _uses_mutex(const Walk *w, const CallSite *site)
     static const char *const with_handle[] = {
         "xSemaphoreTake", "xSemaphoreGive", "xSemaphoreTakeFromISR", "xSemaphoreGiveFromISR",
     };
-    if (name_in(site->name, always, COUNT_OF(always))) return true;
-    if (!name_in(site->name, with_handle, COUNT_OF(with_handle)) ||
-        site->node->data.call.args.count == 0) return false;
-    return _holds_mutex(w->scan, w->function, site->node->data.call.args.nodes[0]);
+    if (name_in(site->api, always, COUNT_OF(always))) return true;
+    /* In a macro the name may be a parameter */
+    return site->call == site->node && site->call->data.call.args.count > 0 &&
+           name_in(site->api, with_handle, COUNT_OF(with_handle)) &&
+           _holds_mutex(w->scan, w->function, site->call->data.call.args.nodes[0]);
 }
 
-static bool _is_forbidden(const ForbiddenCall *call, const char *name)
+static bool _matches(const char *pattern, const char *name)
 {
-    return call->is_prefix ? strncmp(name, call->name, strlen(call->name)) == 0
-                           : strcmp(name, call->name) == 0;
+    size_t length = strlen(pattern);
+    return pattern[length - 1] == '*' ? strncmp(name, pattern, length - 1) == 0
+                                      : strcmp(name, pattern) == 0;
 }
 
-static bool _waits(const Walk *w, const CallSite *site)
+static void _report_unsafe(Walk *w, const CallSite *site, const char *name, const char *advice)
 {
-    for (size_t i = 0; i < COUNT_OF(_allowed_without_wait); i++)
-        if (strcmp(site->name, _allowed_without_wait[i].name) == 0)
-            return is_nonzero_argument(w->function, site->node, _allowed_without_wait[i].timeout);
-    return false;
-}
-
-static bool _check_unsafe(Walk *w, const CallSite *site)
-{
-    char description[256], suggestion[128];
-    const char *advice = NULL;
-    snprintf(description, sizeof(description), "%s() must not be called in an interrupt", site->name);
-    for (size_t i = 0; !advice && i < COUNT_OF(_counterparts); i++) {
-        if (strcmp(site->name, _counterparts[i].name) != 0) continue;
-        snprintf(suggestion, sizeof(suggestion), "Use %s() instead.", _counterparts[i].replacement);
-        advice = suggestion;
-    }
-    for (size_t i = 0; !advice && i < COUNT_OF(_forbidden); i++)
-        if (_is_forbidden(&_forbidden[i], site->name)) advice = _forbidden[i].advice;
-    if (!advice && _waits(w, site)) {
-        snprintf(description, sizeof(description),
-                 "%s() must not wait in an interrupt", site->name);
-        advice = "Use a timeout of 0.";
-    }
-    const AnalysisConfig *config = w->scan->index->config;
-    if (!advice && name_in(site->name, (const char *const *)config->isr_unsafe_calls,
-                           config->isr_unsafe_calls_count))
-        advice = ADVICE_TASK;
-    if (!advice) return false;
+    char description[256];
+    snprintf(description, sizeof(description), "%s() must not be called in an interrupt", name);
     _report(w, site, "isr_unsafe_call", PATTERN_CRITICAL, description, advice);
-    return true;
 }
 
-static void _check_slow(Walk *w, const CallSite *site)
+static void _check_api(Walk *w, const CallSite *site)
 {
-    for (size_t i = 0; i < COUNT_OF(_slow); i++) {
-        if (strcmp(site->name, _slow[i].name) != 0) continue;
-        char description[256];
-        snprintf(description, sizeof(description), "%s() in an interrupt - %s",
-                 site->name, _slow[i].problem);
-        _report(w, site, "isr_slow_call", PATTERN_WARNING, description, _slow[i].advice);
-        return;
-    }
-}
-
-static void _check_call(Walk *w, const CallSite *site)
-{
-    if (!site->name) return;
-    if (site->target >= 0) {
-        _follow_call(w, site);
-    } else if (_uses_mutex(w, site)) {
-        char description[256];
+    char description[256];
+    if (_uses_mutex(w, site)) {
         snprintf(description, sizeof(description),
-                 "%s() in an interrupt - only a task can own a mutex", site->name);
+                 "%s() in an interrupt - only a task can own a mutex", site->api);
         _report(w, site, "isr_mutex", PATTERN_CRITICAL, description,
                 "Use a binary semaphore, or let a task do the work that needs the mutex.");
-    } else if (!_check_unsafe(w, site)) {
-        _check_slow(w, site);
+        return;
     }
+    for (size_t i = 0; i < COUNT_OF(_calls); i++) {
+        if (!_matches(_calls[i].name, site->api)) continue;
+        if (!_calls[i].slow) {
+            _report_unsafe(w, site, site->api, _calls[i].advice);
+            return;
+        }
+        snprintf(description, sizeof(description), "%s() in an interrupt - %s",
+                 site->api, _calls[i].slow);
+        _report(w, site, "isr_slow_call", PATTERN_WARNING, description, _calls[i].advice);
+        return;
+    }
+    for (size_t i = 0; i < COUNT_OF(_allowed_without_wait); i++) {
+        if (strcmp(site->api, _allowed_without_wait[i].name) != 0 ||
+            !is_nonzero_argument(w->function, site->call, _allowed_without_wait[i].timeout)) continue;
+        snprintf(description, sizeof(description), "%s() must not wait in an interrupt", site->api);
+        _report(w, site, "isr_unsafe_call", PATTERN_CRITICAL, description, "Use a timeout of 0.");
+    }
+}
+
+static bool _is_return(const char *word, bool is_call)
+{
+    (void)is_call;
+    return strcmp(word, "return") == 0;
+}
+
+static void _check_call(Walk *w, const CioptNode *node)
+{
+    const AnalysisConfig *config = w->scan->index->config;
+    const char *const *unsafe = (const char *const *)config->isr_unsafe_calls;
+    CallSite site = resolve_call(w->scan->index, w->function, node);
+    if (site.target >= 0)
+        _follow_call(w, &site);
+    else if (name_in(site.name, unsafe, config->isr_unsafe_calls_count))
+        _report_unsafe(w, &site, site.name, ADVICE_TASK);
+    else if (name_in(site.api, unsafe, config->isr_unsafe_calls_count))
+        _report_unsafe(w, &site, site.api, ADVICE_TASK);
+    else if (site.api)
+        _check_api(w, &site);
+    /* #define TASK_ONLY() if (xPortInIsrContext()) return */
+    if (site.is_macro && macro_has_word(w->scan->index, site.name, is_context_word) &&
+        macro_has_word(w->scan->index, site.name, _is_return)) w->stopped = true;
 }
 
 /* =========================================================================
@@ -508,23 +493,6 @@ static void _walk_block(Walk *w, const CioptNodeList *stmts)
     }
 }
 
-static void _walk_logical(Walk *w, const CioptNode *node)
-{
-    bool is_and = strcmp(node->data.binary_op.op, "&&") == 0;
-    _walk_if_present(w, node->data.binary_op.left);
-    Outcome left = _outcome(w, node->data.binary_op.left);
-    if (left == RUNS_MAYBE || left == (is_and ? RUNS_ALWAYS : RUNS_NEVER))
-        _walk_if_present(w, node->data.binary_op.right);
-}
-
-static void _walk_call(Walk *w, CioptNode *node)
-{
-    /* Both walks go in the same order, so the call is always further on */
-    const CallSite *calls = w->scan->index->calls + w->function->first_call;
-    while (w->next_call < w->function->call_count && calls[w->next_call].node != node) w->next_call++;
-    if (w->next_call < w->function->call_count) _check_call(w, &calls[w->next_call++]);
-}
-
 static void _walk(CioptNode *node, void *ctx)
 {
     Walk *w = (Walk *)ctx;
@@ -533,7 +501,8 @@ static void _walk(CioptNode *node, void *ctx)
         case CIOPT_NODE_FUNCTION_DEF:
             return;
         case CIOPT_NODE_CALL:
-            _walk_call(w, node);
+        case CIOPT_NODE_IDENTIFIER:
+            _check_call(w, node);
             break;
         case CIOPT_NODE_BLOCK:
             _walk_block(w, &node->data.block.stmts);
@@ -548,36 +517,31 @@ static void _walk(CioptNode *node, void *ctx)
             return;
         case CIOPT_NODE_BINARY_OP: {
             const char *op = node->data.binary_op.op;
-            if (!op || (strcmp(op, "&&") != 0 && strcmp(op, "||") != 0)) break;
-            _walk_logical(w, node);
+            bool is_and = op && strcmp(op, "&&") == 0;
+            if (!is_and && !(op && strcmp(op, "||") == 0)) break;
+            CioptNode *right = node->data.binary_op.right;
+            _walk_choice(w, node->data.binary_op.left, is_and ? right : NULL, is_and ? NULL : right);
             return;
         }
         case CIOPT_NODE_SWITCH:
             _walk_if_present(w, node->data.switch_stmt.value);
-            if (_outcome(w, node->data.switch_stmt.value) == RUNS_MAYBE)
-                _walk_if_present(w, node->data.switch_stmt.body);
-            else
+            if (_outcome(w, node->data.switch_stmt.value) == RUNS_UNPROVEN)
                 _skip(w, node->data.switch_stmt.body);
+            else
+                _walk_if_present(w, node->data.switch_stmt.body);
             return;
         case CIOPT_NODE_FOR:
-        case CIOPT_NODE_WHILE: {
-            Outcome outcome = _outcome(w, ciopt_loop_condition(node));
-            if (outcome != RUNS_NEVER && outcome != RUNS_UNPROVEN) break;
-            _walk_if_present(w, ciopt_loop_condition(node));
-            if (outcome == RUNS_UNPROVEN) _skip(w, ciopt_loop_body(node));
+            _walk_if_present(w, node->data.for_loop.init);
+            _walk_choice(w, node->data.for_loop.condition, node->data.for_loop.body, NULL);
+            _walk_if_present(w, node->data.for_loop.update);
             return;
-        }
+        case CIOPT_NODE_WHILE:
+            _walk_choice(w, node->data.loop.condition, node->data.loop.body, NULL);
+            return;
         default:
             break;
     }
     ciopt_node_visit_children(node, _walk, w);
-}
-
-static void _walk_function(Scan *scan, int id)
-{
-    const EmbeddedFunction *function = &scan->index->functions[id];
-    Walk walk = { scan, id, function, 0, false };
-    _walk_if_present(&walk, function->node->data.func_def.body);
 }
 
 /* =========================================================================
@@ -604,51 +568,32 @@ static bool _is_handler_name(const char *name)
            strncmp(name, "HAL_UART_Abort", 14) != 0 && !strstr(name, "Register");
 }
 
-static void _add_handler(Scan *scan, int function)
+static void _add_handler(int function, void *ctx)
 {
+    Scan *scan = (Scan *)ctx;
     Visit visit = { .caller = -1, .handler = function };
     _add_visit(scan, function, visit);
 }
 
-static void _find_named_handlers(Scan *scan)
+static void _find_handlers(Scan *scan)
 {
+    static const FunctionTaker registrations[] = {
+        { "gpio_isr_handler_add", 1 }, { "gpio_isr_register", 0 }, { "esp_intr_alloc", 2 },
+        { "esp_intr_alloc_intrstatus", 4 }, { "attachInterrupt", 1 },
+        { "irq_set_exclusive_handler", 1 }, { "irq_add_shared_handler", 1 },
+    };
     const FileIndex *index = scan->index;
     for (size_t i = 0; i < index->count; i++) {
         const EmbeddedFunction *function = &index->functions[i];
         if (function->node->data.func_def.is_isr || _is_handler_name(function->name) ||
             name_in(function->name, (const char *const *)index->config->isr_handlers,
                     index->config->isr_handlers_count))
-            _add_handler(scan, (int)i);
+            _add_handler((int)i, scan);
     }
+    find_passed_functions(index, registrations, COUNT_OF(registrations), _add_handler, scan);
 }
 
-static void _find_registered_handlers(Scan *scan)
-{
-    static const struct { const char *name; size_t argument; } registrations[] = {
-        { "gpio_isr_handler_add", 1 }, { "gpio_isr_register", 0 }, { "esp_intr_alloc", 2 },
-        { "esp_intr_alloc_intrstatus", 4 }, { "attachInterrupt", 1 },
-        { "irq_set_exclusive_handler", 1 }, { "irq_add_shared_handler", 1 },
-    };
-    const FileIndex *index = scan->index;
-    for (size_t f = 0; f < index->count; f++) {
-        const EmbeddedFunction *function = &index->functions[f];
-        for (size_t c = 0; c < function->call_count; c++) {
-            const CallSite *site = &index->calls[function->first_call + c];
-            if (!site->name || site->target >= 0) continue;
-            const CioptNodeList *args = &site->node->data.call.args;
-            for (size_t r = 0; r < COUNT_OF(registrations); r++) {
-                if (args->count <= registrations[r].argument ||
-                    strcmp(site->name, registrations[r].name) != 0) continue;
-                int handler = referenced_function(index, function,
-                                                  args->nodes[registrations[r].argument]);
-                for (; handler >= 0; handler = index->functions[handler].next_same)
-                    _add_handler(scan, handler);
-            }
-        }
-    }
-}
-
-void check_interrupt_calls(FileIndex *index, CioptNode *program)
+void check_interrupt_calls(FileIndex *index)
 {
     Scan scan = { 0 };
     scan.index = index;
@@ -656,10 +601,13 @@ void check_interrupt_calls(FileIndex *index, CioptNode *program)
     scan.visits = (Visit *)calloc(index->count, sizeof(Visit));
     scan.queue = (int *)malloc(index->count * sizeof(int));
     if (scan.handles && scan.visits && scan.queue) {
-        _find_named_handlers(&scan);
-        _find_registered_handlers(&scan);
-        if (scan.count > 0) _find_mutexes(&scan, program);
-        for (size_t i = 0; i < scan.count && !index->failed; i++) _walk_function(&scan, scan.queue[i]);
+        _find_handlers(&scan);
+        if (scan.count > 0) _find_mutexes(&scan);
+        for (size_t i = 0; i < scan.count && !index->failed; i++) {
+            int id = scan.queue[i];
+            Walk walk = { &scan, id, &index->functions[id], false };
+            _walk_if_present(&walk, walk.function->node->data.func_def.body);
+        }
     } else {
         index->failed = true;
     }

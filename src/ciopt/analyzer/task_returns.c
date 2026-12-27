@@ -9,7 +9,7 @@
 #define MAX_PASSES 20
 
 typedef struct {
-    const FileIndex *index;
+    FileIndex *index;
     const EmbeddedFunction *function;
     const bool *returns;        /* per function: its end can be reached */
     HashMap *labels;            /* labels that a reachable goto names */
@@ -26,7 +26,7 @@ typedef struct {
  * Calls that do not come back
  * ========================================================================= */
 
-static bool _calls_noreturn(CioptNode *node, void *ctx)
+static bool _is_noreturn(const char *name, bool is_call)
 {
     static const char *const names[] = {
         "vTaskDelete", "osThreadExit", "osThreadTerminate", "pthread_exit",
@@ -35,26 +35,30 @@ static bool _calls_noreturn(CioptNode *node, void *ctx)
         "esp_restart", "esp_system_abort", "esp_deep_sleep", "esp_deep_sleep_start",
         "__builtin_unreachable",
     };
+    return is_call && name_in(name, names, COUNT_OF(names));
+}
+
+static bool _calls_noreturn(CioptNode *node, void *ctx)
+{
+    /* vTaskSuspend(NULL) stops this task; assert(0) stops everything */
     static const char *const if_zero[] = { "vTaskSuspend", "configASSERT", "assert" };
     const Flow *flow = (const Flow *)ctx;
-    if (node->type != CIOPT_NODE_CALL || node->data.call.callee || !node->data.call.name ||
-        is_local(flow->function, node->data.call.name)) return false;
-    int target = find_function(flow->index, node->data.call.name);
-    /* vTaskSuspend(NULL) stops this task; assert(0) stops everything */
-    if (target < 0 && name_in(node->data.call.name, if_zero, COUNT_OF(if_zero)) &&
-        node->data.call.args.count == 1) {
-        Value value = evaluate(flow->function, node->data.call.args.nodes[0]);
+    if (node->type != CIOPT_NODE_CALL && node->type != CIOPT_NODE_IDENTIFIER) return false;
+    CallSite site = resolve_call(flow->index, flow->function, node);
+    if (name_in(site.api, if_zero, COUNT_OF(if_zero)) && site.call->data.call.args.count == 1) {
+        Value value = evaluate(flow->function, site.call->data.call.args.nodes[0]);
         return value.kind == VALUE_KNOWN && value.number == 0;
     }
-    if (target < 0) return name_in(node->data.call.name, names, COUNT_OF(names));
-    for (; target >= 0; target = flow->index->functions[target].next_same)
-        if (!flow->returns[target]) return true;
+    if (site.api) return _is_noreturn(site.api, true) || hashmap_contains(flow->index->noreturns, site.api);
+    if (site.target < 0) return site.is_macro && macro_has_word(flow->index, site.name, _is_noreturn);
+    for (int i = site.target; i >= 0; i = flow->index->functions[i].next_same)
+        if (!flow->returns[i]) return true;
     return false;
 }
 
-/* A call to something this file does not show, which may be an endless loop or
- * the end of the task: ops->run(), APP_EXIT(), app_main_loop() */
-static bool _may_not_return(const Flow *flow, const CioptNode *stmt)
+/* A name that may well be an endless loop or the end of the task: APP_EXIT,
+ * app_main_loop. Anything in capitals may be a macro that does the same. */
+static bool _is_doubtful(const char *name, bool is_call)
 {
     static const char *const harmless[] = {
         "ESP_LOG", "ESP_EARLY_LOG", "ESP_DRAM_LOG", "ESP_ERROR_CHECK", "UNUSED", "__HAL_",
@@ -62,28 +66,35 @@ static bool _may_not_return(const Flow *flow, const CioptNode *stmt)
     static const char *const words[] = {
         "loop", "forever", "exit", "restart", "reboot", "panic", "abort", "_run", "_main",
     };
+    if (!is_call || strstr(name, "EXIT_CRITICAL")) return false;
+    for (size_t i = 0; i < COUNT_OF(harmless); i++)
+        if (strncmp(name, harmless[i], strlen(harmless[i])) == 0) return false;
+    if (contains_word(name, words, COUNT_OF(words))) return true;
+    while (*name && !islower((unsigned char)*name)) name++;
+    return !*name;
+}
+
+static bool _is_doubtful_in_macro(const char *word, bool is_call)
+{
+    static const char *const keywords[] = { "for", "while", "goto", "return" };
+    return name_in(word, keywords, COUNT_OF(keywords)) || _is_doubtful(word, is_call);
+}
+
+/* A statement that calls something this file does not show, by such a name or
+ * through a pointer. */
+static bool _may_not_return(const Flow *flow, const CioptNode *stmt)
+{
     const CioptNode *call = stmt->type == CIOPT_NODE_EXPR_STMT ? stmt->data.expr_stmt.expr :
                             stmt->type == CIOPT_NODE_VARIABLE_DECL ? stmt->data.var_decl.init : NULL;
     call = without_casts(call);
     while (call && call->type == CIOPT_NODE_ASSIGNMENT)
         call = without_casts(call->data.assignment.value);
-    if (!call || call->type != CIOPT_NODE_CALL || !call->data.call.name) return false;
-    const char *name = call->data.call.name;
-    if (call->data.call.callee || is_local(flow->function, name) ||
-        hashmap_contains(flow->index->globals, name)) return true;
-    if (find_function(flow->index, name) >= 0 || strstr(name, "EXIT_CRITICAL")) return false;
-    for (size_t i = 0; i < COUNT_OF(harmless); i++)
-        if (strncmp(name, harmless[i], strlen(harmless[i])) == 0) return false;
-    bool is_upper = true;
-    for (const char *p = name; *p; p++) {
-        if (islower((unsigned char)*p)) is_upper = false;
-        for (size_t i = 0; i < COUNT_OF(words); i++) {
-            size_t n = 0;
-            while (words[i][n] && tolower((unsigned char)p[n]) == words[i][n]) n++;
-            if (!words[i][n]) return true;
-        }
-    }
-    return is_upper;
+    if (!call || (call->type != CIOPT_NODE_CALL && call->type != CIOPT_NODE_IDENTIFIER)) return false;
+    CallSite site = resolve_call(flow->index, flow->function, call);
+    if (!site.name) return call->type == CIOPT_NODE_CALL;
+    if (site.api) return _is_doubtful(site.api, true);
+    return site.target < 0 && (_is_doubtful(site.name, true) ||
+                               macro_has_word(flow->index, site.name, _is_doubtful_in_macro));
 }
 
 /* =========================================================================
@@ -220,7 +231,8 @@ static int _return_line(FileIndex *index, size_t i, const bool *returns)
 {
     const EmbeddedFunction *function = &index->functions[i];
     CioptNode *body = function->node->data.func_def.body;
-    if (function->node->data.func_def.has_syntax_error || !body) return 0;
+    if (function->node->data.func_def.has_syntax_error || !body ||
+        function->node->data.func_def.is_noreturn) return 0;
 
     Flow flow = { 0 };
     flow.index = index;
@@ -256,35 +268,22 @@ static void _find_returning(FileIndex *index, bool *returns)
  * Task functions
  * ========================================================================= */
 
-static bool _mark_tasks(const FileIndex *index, bool *is_task)
+static void _mark_task(int function, void *ctx)
 {
-    static const char *const creators[] = {
-        "xTaskCreate", "xTaskCreateStatic", "xTaskCreatePinnedToCore",
-        "xTaskCreateStaticPinnedToCore",
-    };
-    bool any = false;
-    for (size_t f = 0; f < index->count; f++) {
-        const EmbeddedFunction *function = &index->functions[f];
-        for (size_t c = 0; c < function->call_count; c++) {
-            const CallSite *site = &index->calls[function->first_call + c];
-            const CioptNodeList *args = &site->node->data.call.args;
-            if (site->target >= 0 || args->count == 0 ||
-                !name_in(site->name, creators, COUNT_OF(creators))) continue;
-            int task = referenced_function(index, function, args->nodes[0]);
-            for (; task >= 0; task = index->functions[task].next_same) is_task[task] = any = true;
-        }
-    }
-    return any;
+    ((bool *)ctx)[function] = true;
 }
 
 void check_task_returns(FileIndex *index)
 {
+    static const FunctionTaker creators[] = {
+        { "xTaskCreate", 0 }, { "xTaskCreateStatic", 0 }, { "xTaskCreatePinnedToCore", 0 },
+        { "xTaskCreateStaticPinnedToCore", 0 },
+    };
     bool *is_task = (bool *)calloc(index->count, sizeof(bool));
     bool *returns = (bool *)calloc(index->count, sizeof(bool));
-    if (!is_task || !returns) {
-        index->failed = true;
-    } else if (_mark_tasks(index, is_task)) {
-        _find_returning(index, returns);
+    if (is_task && returns) {
+        find_passed_functions(index, creators, COUNT_OF(creators), _mark_task, is_task);
+        if (memchr(is_task, true, index->count * sizeof(bool))) _find_returning(index, returns);
         for (size_t i = 0; i < index->count; i++) {
             int line = is_task[i] ? _return_line(index, i, returns) : 0;
             if (line)
@@ -292,6 +291,8 @@ void check_task_returns(FileIndex *index)
                                "This task function can return, which a FreeRTOS task must never do",
                                "Loop forever, or call vTaskDelete(NULL) before the function ends.", NULL);
         }
+    } else {
+        index->failed = true;
     }
     free(is_task);
     free(returns);

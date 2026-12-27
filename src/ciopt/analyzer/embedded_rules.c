@@ -7,7 +7,7 @@ int detect_embedded_issues(CioptNode *program, const AnalysisConfig *config,
     if (!program || !config || !patterns || count == 0) return 0;
     FileIndex index;
     if (file_index_build(&index, program, config, patterns, count)) {
-        check_interrupt_calls(&index, program);
+        check_interrupt_calls(&index);
         check_critical_sections(&index);
         check_task_returns(&index);
     }

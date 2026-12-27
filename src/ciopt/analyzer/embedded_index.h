@@ -19,16 +19,20 @@ extern "C" {
 
 #define COUNT_OF(array) (sizeof(array) / sizeof((array)[0]))
 
+/* A call, with macros of this file seen through where that is possible */
 typedef struct {
-    CioptNode *node;
-    const char *name;       /* NULL for a call through a pointer or variable */
+    const CioptNode *node;
+    const char *name;       /* as written; NULL for a call through a pointer */
     int target;             /* a function of this file, or -1 */
+    const char *api;        /* the outside function called, or NULL if not known */
+    const CioptNode *call;  /* the call with its arguments, perhaps from a macro */
+    bool is_macro;
 } CallSite;
 
 typedef struct {
     CioptNode *node;
     const char *name;
-    size_t first_call;      /* its calls are consecutive, in evaluation order */
+    size_t first_call;      /* its calls are consecutive */
     size_t call_count;
     HashMap *variables;     /* name -> VariableFlags */
     int next_same;          /* another definition of the same name, or -1 */
@@ -37,13 +41,16 @@ typedef struct {
 } EmbeddedFunction;
 
 typedef struct {
+    CioptNode *program;
     EmbeddedFunction *functions;
     size_t count;
     CallSite *calls;
     size_t call_count;
     size_t call_capacity;
     HashMap *by_name;
-    HashMap *globals;
+    HashMap *globals;       /* variables at file scope */
+    HashMap *noreturns;     /* functions declared as never returning */
+    HashMap *expansions;    /* macro name -> its parsed body */
     const AnalysisConfig *config;
     PatternAnalysis **patterns;
     bool failed;            /* out of memory */
@@ -68,9 +75,23 @@ void file_index_free(FileIndex *index);
 /* A function of this file by name, or -1. */
 int find_function(const FileIndex *index, const char *name);
 
-/* The file's function named by an argument such as f, &f or (type)f, or -1. */
-int referenced_function(const FileIndex *index, const EmbeddedFunction *from,
-                        const CioptNode *argument);
+typedef struct {
+    const char *name;
+    size_t argument;
+} FunctionTaker;
+
+/* Call found(function, ctx) for each function of this file that is passed, as
+ * f, &f or (type)f, in that argument of a call to one of the takers. */
+void find_passed_functions(const FileIndex *index, const FunctionTaker *takers, size_t count,
+                           void (*found)(int function, void *ctx), void *ctx);
+
+/* What a call, or a macro without parameters that is one, calls. */
+CallSite resolve_call(FileIndex *index, const EmbeddedFunction *function, const CioptNode *node);
+
+/* Does a macro contain a word that passes the test, itself or through others? */
+typedef bool (*WordTest)(const char *word, bool is_call);
+bool macro_has_word(const FileIndex *index, const char *macro, WordTest test);
+bool is_context_word(const char *word, bool is_call);
 
 /* Is this name a parameter or local variable of the function? */
 bool is_local(const EmbeddedFunction *function, const char *name);
@@ -80,6 +101,9 @@ bool is_unchanged_local(const EmbeddedFunction *function, const char *name);
 
 const CioptNode *without_casts(const CioptNode *node);
 bool name_in(const char *name, const char *const *names, size_t count);
+
+/* Is one of these lower-case words anywhere in the name, in any case? */
+bool contains_word(const char *name, const char *const *words, size_t count);
 
 /* Does this expression ask whether an interrupt is running? */
 bool tests_context(const FileIndex *index, const EmbeddedFunction *function, CioptNode *node);
@@ -98,7 +122,7 @@ void report_finding(FileIndex *index, size_t function, const char *rule, Pattern
                     const char *suggestion, const char *call_path);
 
 /* The rules. Memory problems are recorded in index->failed. */
-void check_interrupt_calls(FileIndex *index, CioptNode *program);
+void check_interrupt_calls(FileIndex *index);
 void check_critical_sections(FileIndex *index);
 void check_task_returns(FileIndex *index);
 
