@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Runs the GitHub Action in action.yml: downloads CiOpt, checks it and runs it.
+# Must work with bash 3.2 (macOS) and Git Bash (Windows).
+set -euo pipefail
+
+fail() {
+    echo "::error title=CiOpt::$1"
+    exit 1
+}
+
+case "$RUNNER_OS-$RUNNER_ARCH" in
+    Linux-X64)   asset=ciopt-linux-x64 ;;
+    Linux-ARM64) asset=ciopt-linux-arm64 ;;
+    macOS-X64)   asset=ciopt-darwin-x64 ;;
+    macOS-ARM64) asset=ciopt-darwin-arm64 ;;
+    Windows-X64) asset=ciopt-win32-x64.exe ;;
+    *) fail "There is no CiOpt program for $RUNNER_OS on $RUNNER_ARCH" ;;
+esac
+
+case "$INPUT_FAIL_ON_FINDINGS" in
+    true|false) ;;
+    *) fail "fail-on-findings must be true or false" ;;
+esac
+
+# The tests set CIOPT_RELEASES to a local folder
+releases=${CIOPT_RELEASES:-https://github.com/asifahamed-ece/ciopt/releases}
+version=${INPUT_VERSION#v}
+case "$version" in
+    latest) url=$releases/latest/download ;;
+    ''|*[!0-9A-Za-z.-]*) fail "version must be 'latest' or a release such as 0.4.0" ;;
+    *) url=$releases/download/v$version ;;
+esac
+
+temp=$RUNNER_TEMP
+if command -v cygpath > /dev/null; then temp=$(cygpath -m "$temp"); fi
+folder=$(mktemp -d "$temp/ciopt.XXXXXX")
+trap 'rm -rf "$folder"' EXIT
+
+for file in "$asset" SHA256SUMS; do
+    curl --fail --silent --show-error --location --retry 3 --output "$folder/$file" "$url/$file" ||
+        fail "Cannot download $url/$file"
+done
+
+# Read from standard input, so that the file name cannot change the output
+sha256() {
+    if command -v sha256sum > /dev/null; then sha256sum; else shasum -a 256; fi
+}
+expected=$(awk -v name="$asset" '{ sub(/^\*/, "", $2) } $2 == name { print $1; exit }' "$folder/SHA256SUMS")
+actual=$(sha256 < "$folder/$asset")
+actual=${actual%% *}
+[ -n "$expected" ] || fail "SHA256SUMS does not list $asset"
+[ "$actual" = "$expected" ] || fail "The checksum of $asset is wrong"
+chmod +x "$folder/$asset"
+
+options=(analyze)
+if [ -n "$INPUT_THRESHOLD" ]; then options+=(--threshold "$INPUT_THRESHOLD"); fi
+if [ -n "$INPUT_CONFIG" ]; then options+=(--config "$INPUT_CONFIG"); fi
+if [ -n "$INPUT_BASELINE" ]; then options+=(--baseline "$INPUT_BASELINE"); fi
+
+paths=()
+while IFS=$' \t\r' read -r path || [ -n "$path" ]; do
+    if [ -n "$path" ]; then paths+=("$path"); fi
+done <<< "$INPUT_PATHS"
+[ ${#paths[@]} -gt 0 ] || fail "paths is empty"
+
+status=0
+if [ -n "$INPUT_SARIF_FILE" ]; then
+    mkdir -p "$(dirname "$INPUT_SARIF_FILE")"
+    "$folder/$asset" "${options[@]}" --format sarif --output "$INPUT_SARIF_FILE" -- "${paths[@]}" || status=$?
+    case $status in
+        0|2) echo "sarif-file=$INPUT_SARIF_FILE" >> "$GITHUB_OUTPUT" ;;
+    esac
+fi
+# Run again for the log: without it a failed step would not say what was found
+case $status in
+    0|2)
+        status=0
+        "$folder/$asset" "${options[@]}" -- "${paths[@]}" || status=$?
+        ;;
+esac
+echo "exit-code=$status" >> "$GITHUB_OUTPUT"
+
+case $status in
+    0) ;;
+    2)
+        if [ "$INPUT_FAIL_ON_FINDINGS" = true ]; then
+            fail "Critical findings, or a function over the threshold. See the log."
+        fi
+        echo "::warning title=CiOpt::Critical findings, or a function over the threshold. See the log."
+        ;;
+    *) fail "The analysis failed with exit code $status" ;;
+esac

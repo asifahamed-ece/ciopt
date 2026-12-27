@@ -1,0 +1,48 @@
+name: CiOpt
+description: Find slow and unsafe C code, and interrupt and RTOS mistakes, without running it
+author: Asif Ahamed
+branding:
+  icon: search
+  color: blue
+
+inputs:
+  paths:
+    description: Files and directories to analyze, one on each line. More than one needs CiOpt 0.4.0.
+    default: "."
+  version:
+    description: CiOpt release to use, for example 0.4.0.
+    default: latest
+  threshold:
+    description: Worst acceptable complexity, for example O(n). CiOpt uses O(n^2) if this is empty.
+  config:
+    description: Configuration file. If empty, .ciopt.conf is used when it exists. Needs CiOpt 0.3.0.
+  baseline:
+    description: Baseline file with findings to hide. Needs CiOpt 0.4.0.
+  sarif-file:
+    description: Also write a SARIF report to this file. Needs CiOpt 0.4.0.
+  fail-on-findings:
+    description: Fail when CiOpt exits with 2, for a critical finding or an exceeded threshold. A failed analysis always fails.
+    default: "true"
+
+outputs:
+  exit-code:
+    description: Exit code of CiOpt (0, 1 or 2). Empty if it could not be downloaded.
+    value: ${{ steps.ciopt.outputs.exit-code }}
+  sarif-file:
+    description: Path of the SARIF report. Empty if none was written.
+    value: ${{ steps.ciopt.outputs.sarif-file }}
+
+runs:
+  using: composite
+  steps:
+    - id: ciopt
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/.github/scripts/action.sh"
+      env:
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_THRESHOLD: ${{ inputs.threshold }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
