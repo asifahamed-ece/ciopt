@@ -3,7 +3,7 @@
 
 usage: run_cli.py path/to/ciopt
 """
-import json, os, subprocess, sys, tempfile
+import json, os, subprocess, sys, tempfile, urllib.parse
 
 EXE = os.path.abspath(sys.argv[1])
 LINEAR = "int f(int*a,int n){int s=0;for(int i=0;i<n;i++)s+=a[i];return s;}\n"
@@ -59,7 +59,7 @@ with tempfile.TemporaryDirectory() as tmp:
     os.mkdir(os.path.join(tmp, "empty"))
     exits(1, os.path.join(tmp, "empty"))
     if os.path.exists("/dev/full"):
-        for fmt in ("terminal", "json", "html"):
+        for fmt in ("terminal", "json", "html", "sarif"):
             exits(1, linear, "-f", fmt, "-o", "/dev/full")
 
     write("tree/b.c", LINEAR)
@@ -347,6 +347,187 @@ with tempfile.TemporaryDirectory() as tmp:
     flags = [fn["exceeds_threshold"] for f in report["files"] for fn in f["functions"]]
     check("exceeds_threshold: every function in every file", flags == [False, True] and
           got.returncode == 2, flags)
+
+    # SARIF 2.1.0
+    def sarif_doc(args, code=None, **kwargs):
+        got = run(*args, "-f", "sarif", **kwargs)
+        if code is not None:
+            check(f"sarif exit {code}", got.returncode == code, got.stderr[:200])
+        try:
+            doc = json.loads(got.stdout)
+        except Exception as error:
+            check("sarif is JSON", False, f"{error} {got.stdout[:200]!r}")
+            return got, None
+        return got, doc
+
+    def valid_sarif(name, doc, want_results=None):
+        ok = isinstance(doc, dict) and doc.get("version") == "2.1.0" and \
+            isinstance(doc.get("runs"), list) and len(doc["runs"]) == 1
+        run_obj = doc["runs"][0] if ok else {}
+        driver = run_obj.get("tool", {}).get("driver", {})
+        rules = driver.get("rules", [])
+        results = run_obj.get("results", [])
+        ok = ok and driver.get("name") == "CiOpt" and driver.get("version") == "0.2.0" and \
+            isinstance(driver.get("informationUri"), str) and driver["informationUri"] and \
+            isinstance(rules, list) and isinstance(results, list)
+        if want_results is not None:
+            ok = ok and len(results) == want_results
+        levels = {"error": 0, "warning": 1, "note": 2}
+        last = -1
+        used = {}
+        for idx, result in enumerate(results):
+            rule_id = result.get("ruleId")
+            rule_index = result.get("ruleIndex")
+            level = result.get("level")
+            rule_ok = isinstance(rule_index, int) and 0 <= rule_index < len(rules) and \
+                rules[rule_index].get("id") == rule_id
+            if rule_id:
+                used[rule_id] = True
+            rule = rules[rule_index] if rule_ok else {}
+            ok = ok and rule_ok and level in levels and \
+                isinstance(result.get("message", {}).get("text"), str) and \
+                len(result.get("locations", [])) == 1 and \
+                isinstance(result.get("partialFingerprints"), dict) and \
+                result["partialFingerprints"] and \
+                rule.get("id") == rule_id and \
+                isinstance(rule.get("shortDescription", {}).get("text"), str) and \
+                rule["shortDescription"]["text"] and \
+                isinstance(rule.get("help", {}).get("text"), str) and rule["help"]["text"] and \
+                rule.get("defaultConfiguration", {}).get("level") in levels
+            ok = ok and levels.get(level, -1) >= last
+            last = levels.get(level, -1)
+            loc = result.get("locations", [{}])[0]
+            physical = loc.get("physicalLocation", {})
+            artifact = physical.get("artifactLocation", {})
+            region = physical.get("region", {})
+            ok = ok and isinstance(artifact.get("uri"), str) and artifact["uri"] and \
+                isinstance(region.get("startLine"), int) and region["startLine"] >= 1 and \
+                "startColumn" not in region and "endColumn" not in region
+            if not artifact.get("uri", "").startswith("file://"):
+                ok = ok and artifact.get("uriBaseId") == "%SRCROOT%"
+            for value in result.get("partialFingerprints", {}).values():
+                ok = ok and isinstance(value, str) and len(value) == 16 and \
+                    all(c in "0123456789abcdef" for c in value)
+        ok = ok and all(rule.get("id") in used for rule in rules)
+        check(f"sarif: {name}", ok, f"rules={rules[:2]} results={results[:2]}")
+
+    # Structure, levels, messages and order
+    got, doc = sarif_doc([project, "--threshold", "O(n)"], 2, cwd=tmp)
+    valid_sarif("structure and order", doc)
+    results = doc["runs"][0]["results"]
+    by_rule = {r["ruleId"]: r for r in results}
+    check("sarif: every level", {r["level"] for r in results} == {"error", "warning", "note"},
+          [r["level"] for r in results])
+    check("sarif: severity mapping", by_rule.get("unsafe_gets", {}).get("level") == "error" and
+          by_rule.get("realloc_in_loop", {}).get("level") == "warning" and
+          by_rule.get("unreachable", {}).get("level") == "note" and
+          by_rule.get("complexity", {}).get("level") == "warning", by_rule.keys())
+    check("sarif: call path in message",
+          "EXTI0_IRQHandler -> xQueueSend" in by_rule["isr_unsafe_call"]["message"]["text"],
+          by_rule["isr_unsafe_call"]["message"])
+    artifact = by_rule["unsafe_gets"]["locations"][0]["physicalLocation"]["artifactLocation"]
+    check("sarif: relative path encoded", artifact.get("uri") == "project/src/a%20b%25.c" and
+          artifact.get("uriBaseId") == "%SRCROOT%", artifact)
+    sarif_out = os.path.join(tmp, "report.sarif")
+    got_out = run(project, "--threshold", "O(n)", "-f", "sarif", "-o", sarif_out, cwd=tmp)
+    check("sarif: output file", got_out.returncode == 2 and
+          json.loads(open(sarif_out, "rb").read())["version"] == "2.1.0", got_out.stderr)
+
+    # Escaped file names, spaces, percent and non-ASCII
+    names = "names"
+    expected = ["names/sp ace % \u00e4.c", "names/caf\u00e9/\u0ba4\u0bae\u0bbf\u0bb4\u0bcd/na\u00efve.c"]
+    finding_source = "char *gets(char *);\nvoid f(char *b){gets(b);}\n"
+    for name in expected:
+        write(name, finding_source)
+    if os.name == "posix":
+        quoted = 'names/qu"ote %.c'
+        write(quoted, finding_source)
+        expected.append(quoted)
+    got, doc = sarif_doc([names], 2, cwd=tmp)
+    uris = sorted((r["locations"][0]["physicalLocation"]["artifactLocation"]
+                   for r in doc["runs"][0]["results"]), key=lambda a: a["uri"])
+    pairs = sorted((a["uri"], urllib.parse.unquote(a["uri"])) for a in uris)
+    check("sarif: strange names are encoded",
+          len(uris) == len(expected) and
+          all(a.get("uriBaseId") == "%SRCROOT%" for a in uris) and
+          pairs == sorted((urllib.parse.quote(path, safe="/"), path) for path in expected),
+          (pairs, expected))
+    # A file outside the current directory gets an absolute file:// URI
+    outside = write("outside/out.c", "char *gets(char *);\nvoid f(char *b){gets(b);}\n")
+    got, doc = sarif_doc(["../outside/out.c"], 2, cwd=os.path.join(tmp, "names"))
+    artifact = doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]
+    absolute = os.path.abspath(outside).replace(os.sep, "/")
+    quoted_abs = urllib.parse.quote(absolute, safe="/")
+    expected_uri = "file://" + quoted_abs if absolute.startswith("/") else "file:///" + quoted_abs
+    check("sarif: file outside current directory", artifact.get("uri") == expected_uri and
+          "uriBaseId" not in artifact, artifact)
+    # Backslashes never appear in URIs
+    check("sarif: forward slashes only",
+          all("\\" not in r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+              for r in doc["runs"][0]["results"]), doc["runs"][0]["results"][0])
+
+    # Silenced and hidden findings do not appear; empty results are valid
+    quiet = write("quiet_sarif.c", "char *gets(char *);\nvoid f(char *b){gets(b); // ciopt-ignore: unsafe_gets\n}\n")
+    got, doc = sarif_doc([quiet], 0, cwd=tmp)
+    valid_sarif("silenced finding", doc, 0)
+    got, doc = sarif_doc(["linear.c"], 0, cwd=tmp)
+    valid_sarif("empty result", doc, 0)
+    sarif_base = os.path.join(tmp, "sarif.base")
+    run(project, "--threshold", "O(n)", "--write-baseline", sarif_base, cwd=tmp)
+    got, doc = sarif_doc([project, "--threshold", "O(n)", "--baseline", sarif_base], 0, cwd=tmp)
+    valid_sarif("all findings hidden", doc, 0)
+    invocations = doc["runs"][0].get("invocations", [])
+    check("sarif: hidden count reported",
+          invocations and invocations[0].get("properties", {}).get("hidden_by_baseline") == 5 and
+          doc["runs"][0].get("properties", {}).get("hidden_by_baseline") == 5, invocations)
+    write("project/src/a b%.c", PROJECT.replace("gets(b);", "gets(b);\ngets(b);"))
+    got, doc = sarif_doc([project, "--threshold", "O(n)", "--baseline", sarif_base], 2, cwd=tmp)
+    valid_sarif("new finding after baseline", doc, 1)
+    check("sarif: hidden count with new finding",
+          doc["runs"][0]["results"][0]["ruleId"] == "unsafe_gets" and
+          doc["runs"][0]["invocations"][0]["properties"]["hidden_by_baseline"] == 5)
+    write("project/src/a b%.c", PROJECT)
+
+    # Fingerprints match the baseline and survive lines moving
+    fp_src = write("fp/src.c", "char *gets(char *);\nvoid f(char *b){gets(b);}\n")
+    fp_base = os.path.join(tmp, "fp.base")
+    run(fp_src, "--write-baseline", fp_base, cwd=tmp)
+    baseline_line = open(fp_base, "rb").read().splitlines()[2]
+    baseline_fp = baseline_line.split(b" ", 1)[0].decode()
+    got, before = sarif_doc(["fp/src.c"], 2, cwd=tmp)
+    before_results = before["runs"][0]["results"]
+    write("fp/src.c", "\n// moved\n" + open(fp_src).read())
+    got, after = sarif_doc(["fp/src.c"], 2, cwd=tmp)
+    after_results = after["runs"][0]["results"]
+    check("sarif: fingerprint matches baseline and lines move",
+          len(before_results) == 1 and len(after_results) == 1 and
+          list(before_results[0]["partialFingerprints"].values()) == [baseline_fp] and
+          after_results[0]["partialFingerprints"] == before_results[0]["partialFingerprints"] and
+          after_results[0]["locations"][0]["physicalLocation"]["region"]["startLine"] ==
+          before_results[0]["locations"][0]["physicalLocation"]["region"]["startLine"] + 2,
+          (before_results, after_results, baseline_fp))
+    fp2_src = write("fp2/src.c", finding_source)
+    fp2_base = os.path.join(tmp, "fp2.base")
+    got, doc = sarif_doc([fp2_src, "--write-baseline", fp2_base], 0)
+    written_fp = open(fp2_base, "rb").read().splitlines()[2].split(b" ", 1)[0].decode()
+    check("sarif: fingerprint uses write-baseline directory",
+          list(doc["runs"][0]["results"][0]["partialFingerprints"].values()) == [written_fp],
+          (doc["runs"][0]["results"][0], written_fp))
+
+    # Parse errors are invocation notifications, not results
+    parse_bad = write("parse_bad.c", "int f(int n) { return n +; }\n")
+    got, doc = sarif_doc([parse_bad], cwd=tmp)
+    valid_sarif("parse errors", doc)
+    notifications = doc["runs"][0].get("invocations", [{}])[0].get("toolExecutionNotifications", [])
+    check("sarif: parse errors are notifications",
+          notifications and any("syntax" in n.get("message", {}).get("text", "").lower() or
+                                "line" in n.get("message", {}).get("text", "").lower()
+                                for n in notifications) and
+          all(r["ruleId"] != "parse_error" for r in doc["runs"][0]["results"]), notifications)
+
+    # Thousands of results stay valid
+    got, doc = sarif_doc(["big.c"], 2, cwd=tmp)
+    valid_sarif("thousands of findings", doc, 5000)
 
     # Code that used to crash the analyzer
     loops = "for(int i=0;i<n;i++)"

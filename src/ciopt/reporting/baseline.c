@@ -225,11 +225,12 @@ int baseline_apply(Baseline *b, const char *filepath, FunctionReport *func)
 
     for (size_t i = 0; i < func->findings_count; i++) {
         Finding *finding = &func->findings[i];
+        finding->fingerprint = finding_fingerprint(finding, path, func->name,
+                                                   finding_detail(finding, func));
         if (strcmp(finding->rule, COMPLEXITY_RULE) == 0)
             finding->hidden = func->complexity_hidden = _take_complexity(b, finding, path, func);
         else
-            finding->hidden = _take(b, finding_fingerprint(finding, path, func->name,
-                                                           finding->call_path));
+            finding->hidden = _take(b, finding->fingerprint);
     }
     free(path);
 

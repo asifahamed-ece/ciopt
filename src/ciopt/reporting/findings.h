@@ -33,6 +33,9 @@ uint64_t finding_fingerprint(const Finding *finding, const char *path,
 /* The call path or, for a complexity, its class; may be NULL */
 const char *finding_detail(const Finding *finding, const FunctionReport *func);
 
+/* Set each finding's fingerprint from path relative to the current directory. */
+void findings_set_fingerprints(FunctionReport *func, const char *path);
+
 /* Free the contents of a finding */
 void finding_clear(Finding *finding);
 

@@ -25,7 +25,8 @@ typedef enum {
 typedef enum {
     FORMAT_TERMINAL = 0,
     FORMAT_HTML,
-    FORMAT_JSON
+    FORMAT_JSON,
+    FORMAT_SARIF
 } ReportFormat;
 
 /* Known algorithmic complexity classes, ordered from best to worst */
@@ -80,6 +81,8 @@ typedef struct {
     char **disabled_rules;                          /* Rules that report nothing */
     struct Baseline *baseline;                      /* Known findings to hide, or NULL; not
                                                        owned. See reporting/baseline.h */
+    char *fingerprint_base;                         /* Directory for reported fingerprints,
+                                                       or NULL; owned */
 } AnalysisConfig;
 
 /* Create default analysis configuration. Caller must free with config_free(). */

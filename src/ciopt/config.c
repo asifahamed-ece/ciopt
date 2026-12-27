@@ -145,6 +145,7 @@ void config_free(AnalysisConfig *config)
     if (!config) return;
 
     free(config->output_path);
+    free(config->fingerprint_base);
 
     _free_list(config->file_extensions, config->file_extensions_count);
     _free_list(config->exclude_dirs, config->exclude_dirs_count);

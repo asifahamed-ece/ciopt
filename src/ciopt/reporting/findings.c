@@ -54,6 +54,16 @@ const char *finding_detail(const Finding *finding, const FunctionReport *func)
     return complexity_class_to_string(func->complexity->estimated_complexity);
 }
 
+void findings_set_fingerprints(FunctionReport *func, const char *path)
+{
+    if (!func || !func->findings || !path) return;
+    for (size_t i = 0; i < func->findings_count; i++) {
+        Finding *finding = &func->findings[i];
+        finding->fingerprint = finding_fingerprint(finding, path, func->name,
+                                                   finding_detail(finding, func));
+    }
+}
+
 /*============================================================================
  * Collecting
  *============================================================================*/

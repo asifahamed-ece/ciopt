@@ -29,6 +29,7 @@ typedef struct {
     char *suggestion;
     char *call_path;        /* or NULL */
     uint64_t line_hash;     /* of the first line, without spaces */
+    uint64_t fingerprint;   /* baseline fingerprint, relative to a baseline or cwd */
     bool hidden;            /* in the baseline, so not part of the reports */
 } Finding;
 

@@ -14,6 +14,7 @@
 #include "ciopt/reporting/terminal_reporter.h"
 #include "ciopt/reporting/html_reporter.h"
 #include "ciopt/reporting/json_reporter.h"
+#include "ciopt/reporting/sarif_reporter.h"
 #include "ciopt/reporting/report.h"
 #include "ciopt/reporting/baseline.h"
 #include "ciopt/utils/file_path.h"
@@ -39,6 +40,7 @@ static const struct {
     { "terminal", "Terminal", FORMAT_TERMINAL, NULL, NULL },
     { "html", "HTML", FORMAT_HTML, save_html_report, NULL },
     { "json", "JSON", FORMAT_JSON, save_json_report, render_json },
+    { "sarif", "SARIF", FORMAT_SARIF, save_sarif_report, render_sarif },
 };
 
 static void print_usage(FILE *out, const char *prog)
@@ -297,6 +299,11 @@ static int analyze(const char *prog, int argc, char *argv[])
     if (!config) {
         fprintf(stderr, "Error: Failed to create configuration\n");
         return EXIT_FAILED;
+    }
+    if (opts.write_baseline_path) {
+        char *parent = path_parent(opts.write_baseline_path);
+        config->fingerprint_base = parent ? path_canonical(parent) : NULL;
+        free(parent);
     }
     config->verbose = opts.verbose;
     config->report_format = opts.format;

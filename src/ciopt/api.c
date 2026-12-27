@@ -42,14 +42,32 @@ static FunctionReport *_analyze_function(CioptNode *func_node,
     return fr;
 }
 
+/* A path as a baseline in the current directory would write it */
+static char *_relative_to_base(const char *filepath, const char *base)
+{
+    char *full = path_canonical(filepath);
+    char *cwd = base ? NULL : path_canonical(".");
+    const char *directory = base ? base : cwd;
+    char *relative = full && directory ? path_relative(directory, full) : NULL;
+    if (!relative && filepath) relative = strdup(filepath);
+    free(full);
+    free(cwd);
+    return relative;
+}
+
 /* Settle what is reported for a function, now that all checks have run */
 static bool _finish_function(FunctionReport *func, const SourceFile *sf, const uint64_t *line_hashes,
-                             const Suppressions *suppressions, AnalysisConfig *config)
+                             const Suppressions *suppressions, AnalysisConfig *config,
+                             const char *fingerprint_path)
 {
+    bool need_path = config->fingerprint_base != NULL || config->baseline == NULL;
     suppressions_apply(suppressions, config, func->patterns, func->dead_code);
     bool ok = line_hashes &&
-              findings_collect(func, config, line_hashes, sf->line_count) == 0 &&
-              (!config->baseline || baseline_apply(config->baseline, sf->path, func) == 0);
+              findings_collect(func, config, line_hashes, sf->line_count) == 0;
+    if (ok && config->baseline)
+        ok = baseline_apply(config->baseline, sf->path, func) == 0;
+    if (ok && need_path && !fingerprint_path) ok = false;
+    if (ok && fingerprint_path) findings_set_fingerprints(func, fingerprint_path);
     func->severity = determine_severity(func, config);
     return ok;
 }
@@ -61,7 +79,9 @@ static void _finish_functions(FileReport *fr, CioptNode *ast, const SourceFile *
     PatternAnalysis **patterns = (PatternAnalysis **)calloc(count + 1, sizeof(*patterns));
     Suppressions *suppressions = suppressions_read(sf->content, sf->content_len);
     uint64_t *line_hashes = findings_hash_lines(sf->content, sf->content_len, sf->line_count);
-    bool ok = patterns && suppressions;
+    bool need_path = config->fingerprint_base != NULL || config->baseline == NULL;
+    char *fingerprint_path = need_path ? _relative_to_base(sf->path, config->fingerprint_base) : NULL;
+    bool ok = patterns && suppressions && (!need_path || fingerprint_path);
     for (size_t i = 0; i < count; i++) ok = ok && functions[i] && functions[i]->name;
 
     if (patterns && config->detect_embedded_issues) {
@@ -75,7 +95,8 @@ static void _finish_functions(FileReport *fr, CioptNode *ast, const SourceFile *
     }
     for (size_t i = 0; i < count; i++) {
         if (!functions[i]) continue;
-        if (!_finish_function(functions[i], sf, line_hashes, suppressions, config)) ok = false;
+        if (!_finish_function(functions[i], sf, line_hashes, suppressions, config,
+                              fingerprint_path)) ok = false;
         if (file_report_add_function(fr, functions[i]) != 0) {
             function_report_free(functions[i]);
             ok = false;
@@ -84,6 +105,7 @@ static void _finish_functions(FileReport *fr, CioptNode *ast, const SourceFile *
     if (!ok) file_report_add_error(fr, "Out of memory during analysis");
     suppressions_free(suppressions);
     free(line_hashes);
+    free(fingerprint_path);
     free(patterns);
 }
 
