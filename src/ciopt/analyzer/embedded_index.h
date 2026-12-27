@@ -18,13 +18,11 @@ extern "C" {
  *============================================================================*/
 
 #define COUNT_OF(array) (sizeof(array) / sizeof((array)[0]))
-#define MAX_TRACKED_PARAMS 8
 
 typedef struct {
     CioptNode *node;
     const char *name;       /* NULL for a call through a pointer or variable */
     int target;             /* a function of this file, or -1 */
-    bool reported;
 } CallSite;
 
 typedef struct {
@@ -62,9 +60,6 @@ typedef struct {
     long long number;
 } Value;
 
-/* Arguments of the call that led into a function. NULL means nothing known. */
-typedef Value ArgumentValues[MAX_TRACKED_PARAMS];
-
 /* Returns false when out of memory; free the index in both cases. */
 bool file_index_build(FileIndex *index, CioptNode *program, const AnalysisConfig *config,
                       PatternAnalysis **patterns, size_t count);
@@ -89,11 +84,14 @@ bool name_in(const char *name, const char *const *names, size_t count);
 /* Does this expression ask whether an interrupt is running? */
 bool tests_context(const FileIndex *index, const EmbeddedFunction *function, CioptNode *node);
 
-Value evaluate(const EmbeddedFunction *function, const Value *arguments, const CioptNode *node);
+/* Does this expression use a parameter, or a variable that was set from one? */
+bool depends_on_parameter(const EmbeddedFunction *function, CioptNode *node);
 
-/* The values a call passes on, or false if none of them is known. */
-bool evaluate_arguments(const FileIndex *index, const EmbeddedFunction *caller,
-                        const Value *arguments, const CioptNode *call, ArgumentValues out);
+/* What a constant expression or a timeout comes to. */
+Value evaluate(const EmbeddedFunction *function, const CioptNode *node);
+
+/* Is this argument certainly a wait of more than 0? */
+bool is_nonzero_argument(const EmbeddedFunction *function, const CioptNode *call, size_t argument);
 
 void report_finding(FileIndex *index, size_t function, const char *rule, PatternSeverity severity,
                     int lineno, int end_lineno, const char *description,

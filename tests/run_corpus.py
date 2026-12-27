@@ -9,6 +9,7 @@ tests/corpus/detectors/*.c  // EXPECT_PATTERN <name|none>
                             // EXPECT_DEAD <number of unreachable statements>
 tests/corpus/embedded/*.c   // RULE <name>[: <call path>], on the line of the finding
                             Any finding without such a mark fails.
+                            // SUGGESTS <text> after it must be in the suggestion
 KNOWN lists answers that are wrong but accepted, with the current result. A
 change in either direction fails, so the list cannot go stale.
 """
@@ -74,6 +75,9 @@ def main():
 
     for path in sorted(glob.glob(HERE + "/corpus/embedded/*.c")):
         lines, stem = open(path, encoding="utf-8").read().splitlines(), os.path.basename(path)[:-2]
+        suggests = [(n, m) for n, line in enumerate(lines, 1)
+                    for m in re.findall(r"// SUGGESTS (.+?)\s*$", line)]
+        lines = [line.split("// SUGGESTS")[0] for line in lines]
         functions, error = analyze(exe, path)
         marks = [(n, *m) for n, line in enumerate(lines, 1)
                  for m in re.findall(r"// RULE (\w+)(?:: (.+?))?\s*$", line)]
@@ -83,6 +87,11 @@ def main():
                      + (p.get("call_path", "") if (p["lineno"], p["name"]) in paths_wanted else "")
                      for f in functions or [] for p in f["anti_patterns"])
         check(stem, "; ".join(want) or "-", error or "; ".join(got) or "-")
+        advice = [(p["lineno"], p["suggestion"]) for f in functions or [] for p in f["anti_patterns"]]
+        missing = [f"{n}: {text}" for n, text in suggests
+                   if not any(line == n and text in said for line, said in advice)]
+        if suggests:
+            check(stem + ":suggestions", "-", "; ".join(missing) or "-")
 
     print(f"=== Corpus: {total - failed - known} right, {known} known limits, {failed} failed ===")
     return failed > 0

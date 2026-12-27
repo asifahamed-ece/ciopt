@@ -9,12 +9,14 @@
 typedef enum {
     VARIABLE_LOCAL = 1,
     VARIABLE_CHANGED = 2,
-    VARIABLE_TESTS_CONTEXT = 4
+    VARIABLE_TESTS_CONTEXT = 4,
+    VARIABLE_FROM_PARAMETER = 8
 } VariableFlags;
 
 typedef struct {
     FileIndex *index;
     EmbeddedFunction *function;
+    bool from_parameter;    /* what changes here depends on a parameter */
 } Collector;
 
 /* =========================================================================
@@ -101,8 +103,8 @@ static bool _has_word(const char *name, const char *word)
 static bool _names_context(const char *name, bool is_call)
 {
     static const char *const words[] = {
-        "inisr", "inirq", "isisr", "isirq", "isinisr", "insideinterrupt", "ininterrupt",
-        "handlermode", "isrcontext", "irqcontext", "interruptcontext", "ipsr", "icsr",
+        "inisr", "inirq", "isisr", "isirq", "insideinterrupt", "ininterrupt",
+        "handlermode", "isrcontext", "irqcontext", "interruptcontext", "inexception", "ipsr", "icsr",
     };
     static const char *const origins[] = { "fromisr", "fromirq", "frominterrupt" };
     if (!name) return false;
@@ -132,8 +134,20 @@ static bool _is_context_test(CioptNode *node, void *ctx)
 
 bool tests_context(const FileIndex *index, const EmbeddedFunction *function, CioptNode *node)
 {
-    Collector c = { (FileIndex *)index, (EmbeddedFunction *)function };
+    Collector c = { (FileIndex *)index, (EmbeddedFunction *)function, false };
     return ciopt_any_node(node, _is_context_test, &c);
+}
+
+static bool _is_from_parameter(CioptNode *node, void *ctx)
+{
+    return node->type == CIOPT_NODE_IDENTIFIER &&
+           (_flags((const EmbeddedFunction *)ctx, node->data.identifier.name) &
+            VARIABLE_FROM_PARAMETER) != 0;
+}
+
+bool depends_on_parameter(const EmbeddedFunction *function, CioptNode *node)
+{
+    return ciopt_any_node(node, _is_from_parameter, (void *)function);
 }
 
 /* =========================================================================
@@ -148,27 +162,44 @@ static bool _returns_constant(CioptNode *node, void *ctx)
     return value && (value->type == CIOPT_NODE_INT_LITERAL || value->type == CIOPT_NODE_IDENTIFIER);
 }
 
+/* The variable that owns a.b, a->b, a[i] or a itself. */
+static const char *_owner(const CioptNode *node)
+{
+    while (node && (node->type == CIOPT_NODE_MEMBER_ACCESS || node->type == CIOPT_NODE_SUBSCRIPT))
+        node = node->type == CIOPT_NODE_SUBSCRIPT ? node->data.subscript.object
+                                                  : node->data.member_access.object;
+    return node && node->type == CIOPT_NODE_IDENTIFIER ? node->data.identifier.name : NULL;
+}
+
+static unsigned _origin(const Collector *c, CioptNode *value)
+{
+    unsigned flags = 0;
+    if (tests_context(c->index, c->function, value)) flags |= VARIABLE_TESTS_CONTEXT;
+    if (c->from_parameter || depends_on_parameter(c->function, value))
+        flags |= VARIABLE_FROM_PARAMETER;
+    return flags;
+}
+
 static void _collect_variables(CioptNode *node, void *ctx)
 {
     Collector *c = (Collector *)ctx;
-    const CioptNode *changed = NULL;
-    CioptNode *value = NULL;
+    Collector inner = *c;
     switch (node->type) {
         case CIOPT_NODE_FUNCTION_DEF:
             return;
         case CIOPT_NODE_VARIABLE_DECL:
-            value = node->data.var_decl.init;
-            _add_flags(c, node->data.var_decl.name, VARIABLE_LOCAL |
-                       (tests_context(c->index, c->function, value) ? VARIABLE_TESTS_CONTEXT : 0u));
+            _add_flags(c, node->data.var_decl.name,
+                       VARIABLE_LOCAL | _origin(c, node->data.var_decl.init));
             break;
         case CIOPT_NODE_ASSIGNMENT:
-            changed = node->data.assignment.target;
-            value = node->data.assignment.value;
+            _add_flags(c, _owner(node->data.assignment.target),
+                       VARIABLE_CHANGED | _origin(c, node->data.assignment.value));
             break;
         case CIOPT_NODE_UNARY_OP: {
             const char *op = node->data.unary_op.op;
             if (op && (strcmp(op, "&") == 0 || strcmp(op, "++") == 0 || strcmp(op, "--") == 0))
-                changed = node->data.unary_op.operand;
+                _add_flags(c, _owner(node->data.unary_op.operand),
+                           VARIABLE_CHANGED | _origin(c, NULL));
             break;
         }
         case CIOPT_NODE_RETURN:
@@ -179,14 +210,21 @@ static void _collect_variables(CioptNode *node, void *ctx)
             if (tests_context(c->index, c->function, node->data.if_stmt.condition) &&
                 ciopt_any_node(node->data.if_stmt.then_body, _returns_constant, NULL))
                 c->function->tests_context = true;
+            inner.from_parameter |= depends_on_parameter(c->function, node->data.if_stmt.condition);
+            break;
+        case CIOPT_NODE_SWITCH:
+            inner.from_parameter |= depends_on_parameter(c->function, node->data.switch_stmt.value);
+            break;
+        case CIOPT_NODE_CALL:
+            /* In read_flag(device, &wait) the result depends on the device */
+            inner.from_parameter |= depends_on_parameter(c->function, node);
             break;
         default:
+            if (ciopt_node_is_loop(node->type))
+                inner.from_parameter |= depends_on_parameter(c->function, ciopt_loop_condition(node));
             break;
     }
-    if (changed && changed->type == CIOPT_NODE_IDENTIFIER)
-        _add_flags(c, changed->data.identifier.name, VARIABLE_CHANGED |
-                   (tests_context(c->index, c->function, value) ? VARIABLE_TESTS_CONTEXT : 0u));
-    ciopt_node_visit_children(node, _collect_variables, c);
+    ciopt_node_visit_children(node, _collect_variables, &inner);
 }
 
 static void _collect_calls(CioptNode *node, void *ctx)
@@ -209,7 +247,6 @@ static void _collect_calls(CioptNode *node, void *ctx)
         site->node = node;
         site->name = name;
         site->target = name ? find_function(index, name) : -1;
-        site->reported = false;
         c->function->call_count++;
     }
     ciopt_node_visit_children(node, _collect_calls, c);
@@ -243,16 +280,17 @@ static void _add_global(CioptNode *node, void *ctx)
 static void _collect_function(FileIndex *index, EmbeddedFunction *function,
                               CioptVisitor collect)
 {
-    Collector c = { index, function };
+    Collector c = { index, function, false };
     if (function->node->data.func_def.body) collect(function->node->data.func_def.body, &c);
 }
 
 static void _add_params(FileIndex *index, EmbeddedFunction *function)
 {
-    Collector c = { index, function };
+    Collector c = { index, function, false };
     const CioptNode *params = function->node->data.func_def.params;
     for (size_t i = 0; params && i < params->data.block.stmts.count; i++)
-        _add_flags(&c, params->data.block.stmts.nodes[i]->data.identifier.name, VARIABLE_LOCAL);
+        _add_flags(&c, params->data.block.stmts.nodes[i]->data.identifier.name,
+                   VARIABLE_LOCAL | VARIABLE_FROM_PARAMETER);
 }
 
 bool file_index_build(FileIndex *index, CioptNode *program, const AnalysisConfig *config,
@@ -319,8 +357,8 @@ static Value _literal(long long number)
 
 static Value _constant(const char *name)
 {
-    static const char *const ones[] = { "pdTRUE", "pdPASS", "TRUE", "true" };
-    static const char *const zeros[] = { "pdFALSE", "pdFAIL", "FALSE", "false", "NULL" };
+    static const char *const ones[] = { "pdTRUE", "pdPASS" };
+    static const char *const zeros[] = { "pdFALSE", "pdFAIL", "NULL" };
     static const char *const forever[] = { "portMAX_DELAY", "osWaitForever" };
     if (name_in(name, ones, COUNT_OF(ones))) return _known(1);
     if (name_in(name, zeros, COUNT_OF(zeros))) return _known(0);
@@ -328,20 +366,6 @@ static Value _constant(const char *name)
     for (const char *p = name; *p; p++)
         if (islower((unsigned char)*p)) return _undecided(VALUE_UNKNOWN);
     return _undecided(VALUE_UNPROVEN);
-}
-
-static Value _variable(const EmbeddedFunction *function, const Value *arguments, const char *name)
-{
-    if (!name) return _undecided(VALUE_UNKNOWN);
-    if (!is_local(function, name)) return _constant(name);
-    const CioptNode *params = function->node->data.func_def.params;
-    if (arguments && params && is_unchanged_local(function, name)) {
-        const CioptNodeList *list = &params->data.block.stmts;
-        for (size_t i = 0; i < list->count && i < MAX_TRACKED_PARAMS; i++)
-            if (list->nodes[i]->data.identifier.name &&
-                strcmp(list->nodes[i]->data.identifier.name, name) == 0) return arguments[i];
-    }
-    return _undecided(VALUE_UNKNOWN);
 }
 
 static Value _either_kind(Value a, Value b)
@@ -379,50 +403,53 @@ static Value _binary(const char *op, Value a, Value b)
     return _either_kind(a, b);
 }
 
-Value evaluate(const EmbeddedFunction *function, const Value *arguments, const CioptNode *node)
+/* pdMS_TO_TICKS(ms), or ms / portTICK_PERIOD_MS */
+static const CioptNode *_milliseconds(const CioptNode *node)
+{
+    static const char *const periods[] = { "portTICK_PERIOD_MS", "portTICK_RATE_MS" };
+    if (node->type == CIOPT_NODE_CALL)
+        return node->data.call.name && strcmp(node->data.call.name, "pdMS_TO_TICKS") == 0 &&
+               node->data.call.args.count == 1 ? node->data.call.args.nodes[0] : NULL;
+    if (node->type != CIOPT_NODE_BINARY_OP || !node->data.binary_op.op ||
+        strcmp(node->data.binary_op.op, "/") != 0) return NULL;
+    const CioptNode *period = without_casts(node->data.binary_op.right);
+    return period && period->type == CIOPT_NODE_IDENTIFIER &&
+           name_in(period->data.identifier.name, periods, COUNT_OF(periods))
+        ? node->data.binary_op.left : NULL;
+}
+
+Value evaluate(const EmbeddedFunction *function, const CioptNode *node)
 {
     node = without_casts(node);
     if (!node) return _undecided(VALUE_UNKNOWN);
+    const CioptNode *milliseconds = _milliseconds(node);
+    if (milliseconds) return evaluate(function, milliseconds);
     switch (node->type) {
         case CIOPT_NODE_INT_LITERAL:
             return _literal(node->data.int_literal.value);
-        case CIOPT_NODE_IDENTIFIER:
-            return _variable(function, arguments, node->data.identifier.name);
+        case CIOPT_NODE_IDENTIFIER: {
+            const char *name = node->data.identifier.name;
+            return !name || is_local(function, name) ? _undecided(VALUE_UNKNOWN) : _constant(name);
+        }
         case CIOPT_NODE_UNARY_OP: {
-            Value value = evaluate(function, arguments, node->data.unary_op.operand);
+            Value value = evaluate(function, node->data.unary_op.operand);
             bool negates = node->data.unary_op.op && strcmp(node->data.unary_op.op, "!") == 0;
             if (negates && value.kind == VALUE_KNOWN) return _known(!value.number);
             return _either_kind(value, value);
         }
         case CIOPT_NODE_BINARY_OP:
             return _binary(node->data.binary_op.op ? node->data.binary_op.op : "",
-                           evaluate(function, arguments, node->data.binary_op.left),
-                           evaluate(function, arguments, node->data.binary_op.right));
-        case CIOPT_NODE_CALL:
-            if (node->data.call.name && strcmp(node->data.call.name, "pdMS_TO_TICKS") == 0 &&
-                node->data.call.args.count == 1) {
-                Value ms = evaluate(function, arguments, node->data.call.args.nodes[0]);
-                if (_is_number(ms, false)) return ms;
-            }
-            return _undecided(VALUE_UNKNOWN);
+                           evaluate(function, node->data.binary_op.left),
+                           evaluate(function, node->data.binary_op.right));
         default:
             return _undecided(VALUE_UNKNOWN);
     }
 }
 
-bool evaluate_arguments(const FileIndex *index, const EmbeddedFunction *caller,
-                        const Value *arguments, const CioptNode *call, ArgumentValues out)
+bool is_nonzero_argument(const EmbeddedFunction *function, const CioptNode *call, size_t argument)
 {
-    bool any = false;
     const CioptNodeList *args = &call->data.call.args;
-    for (size_t i = 0; i < MAX_TRACKED_PARAMS; i++) {
-        out[i] = _undecided(VALUE_UNKNOWN);
-        if (i >= args->count) continue;
-        out[i] = tests_context(index, caller, args->nodes[i])
-            ? _undecided(VALUE_UNPROVEN) : evaluate(caller, arguments, args->nodes[i]);
-        if (out[i].kind != VALUE_UNKNOWN) any = true;
-    }
-    return any;
+    return argument < args->count && _is_number(evaluate(function, args->nodes[argument]), true);
 }
 
 void report_finding(FileIndex *index, size_t function, const char *rule, PatternSeverity severity,

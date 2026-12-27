@@ -37,6 +37,7 @@ static void one_branch(void *arg)
 #endif
 }
 static void waits(void *arg) { while (xQueueReceive(q, &x, portMAX_DELAY) == pdTRUE) x++; }
+static void waits_cmsis(void *arg) { while (osMessageQueueGet(q, &x, 0, osWaitForever) == osOK) x++; }
 static void constant(void *arg) { bool run = true; while (run) x++; }
 static void restarts(void *arg) { work(); esp_restart(); }
 void start(void)
@@ -55,6 +56,7 @@ void start(void)
     xTaskCreate(configured, "a", 128, NULL, 1, NULL);
     xTaskCreate(one_branch, "a", 128, NULL, 1, NULL);
     xTaskCreate(waits, "a", 128, NULL, 1, NULL);
+    xTaskCreate(waits_cmsis, "a", 128, NULL, 1, NULL);
     xTaskCreate(constant, "a", 128, NULL, 1, NULL);
     xTaskCreate(restarts, "a", 128, NULL, 1, NULL);
     xTaskCreate(external, "a", 128, NULL, 1, NULL);

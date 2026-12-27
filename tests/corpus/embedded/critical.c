@@ -68,3 +68,39 @@ void jump(void)
 out:
     vTaskDelay(1);
 }
+void timeouts(TickType_t wait, int n)
+{
+    TickType_t w = 0;
+    portENTER_CRITICAL();
+    xQueueSend(q, &w, w);
+    xQueueSend(q, &w, wait);
+    xQueueSend(q, &w, EXTERNAL_NO_WAIT);
+    xQueueSend(q, &w, n ? 0 : 0);
+    xQueueSend(q, &w, pdMS_TO_TICKS(wait));
+    vTaskDelay(0);
+    vTaskDelay(wait);
+    xQueueSend(q, &w, osWaitForever); // RULE blocking_in_critical
+    xQueueSend(q, &w, pdMS_TO_TICKS(10)); // RULE blocking_in_critical
+    vTaskDelay(10 / portTICK_PERIOD_MS); // RULE blocking_in_critical
+    vTaskDelay((TickType_t)10 / portTICK_RATE_MS); // RULE blocking_in_critical
+    if (0) vTaskDelay(1);
+    if (1) count++; else vTaskDelay(1);
+    if (FEATURE) vTaskDelay(1);
+    while (0) vTaskDelay(1);
+    0 && xQueueSend(q, &w, 5);
+    1 || xQueueSend(q, &w, 5);
+    n && xQueueSend(q, &w, 5); // RULE blocking_in_critical
+    n ? vTaskDelay(1) : (void)0; // RULE blocking_in_critical
+    portEXIT_CRITICAL();
+}
+// A helper that ends the section through other helpers, one of them recursive
+static void again(int n);
+static void end_all(int n) { again(n); }
+static void again(int n) { if (n) end_all(n - 1); else unlock(); }
+void by_helpers(void) { taskENTER_CRITICAL(); end_all(3); vTaskDelay(1); }
+void by_unlock(void) { taskENTER_CRITICAL(); board_unlock(); vTaskDelay(1); }
+void by_exit(void) { taskENTER_CRITICAL(); vPortExitCritical(); vTaskDelay(1); }
+void by_leave(void) { taskENTER_CRITICAL(); LeaveSection(); vTaskDelay(1); }
+void by_release(void) { taskENTER_CRITICAL(); irq->Release(irq); vTaskDelay(1); }
+static void busy(int n) { if (n) busy(n - 1); }
+void by_other(void) { taskENTER_CRITICAL(); busy(3); vTaskDelay(1); } // RULE blocking_in_critical

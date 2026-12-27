@@ -18,7 +18,7 @@ static void send_nested(int x)
         if (!xPortIsInsideInterrupt()) { vTaskDelay(1); continue; }
         x--;
     }
-    xQueueSend(q, &x, 0);
+    xQueueSend(q, &x, 0); // RULE isr_unsafe_call
 }
 static void send_variable(int x)
 {
@@ -36,8 +36,29 @@ static void send_parameter(int x, bool from_isr)
     if (from_isr) xQueueSendFromISR(q, &x, NULL);
     else xQueueSend(q, &x, 0);
 }
+// Every word that is taken for such a question
+static void words(void)
+{
+    if (!in_isr) vTaskDelay(1);
+    if (!inIRQ()) vTaskDelay(1);
+    if (!is_isr) vTaskDelay(1);
+    if (!isIRQ()) vTaskDelay(1);
+    if (!insideInterrupt()) vTaskDelay(1);
+    if (!in_interrupt()) vTaskDelay(1);
+    if (!cpu_handler_mode()) vTaskDelay(1);
+    if (!isr_context) vTaskDelay(1);
+    if (!irq_context()) vTaskDelay(1);
+    if (!interrupt_context()) vTaskDelay(1);
+    if (!xPortInException()) vTaskDelay(1);
+    if (!__get_IPSR()) vTaskDelay(1);
+    if (!from_isr) vTaskDelay(1);
+    if (!fromIRQ) vTaskDelay(1);
+    if (!from_interrupt) vTaskDelay(1);
+    if (!isr) vTaskDelay(1);
+}
 void EXTI1_IRQHandler(void)
 {
+    words();
     send_guarded(1); send_return(1); send_nested(1); send_variable(1);
     send_helper(1); send_ternary(1); send_and(1); send_parameter(1, true);
     if (!xPortInIsrContext()) called_guarded();
@@ -47,6 +68,7 @@ void EXTI1_IRQHandler(void)
 void EXTI2_IRQHandler(void)
 {
     if (xQueueSendFromISR(q, &x, NULL) != pdPASS) printf("full"); // RULE isr_slow_call
+    if (main_isr_count) vTaskDelay(1); // RULE isr_unsafe_call
     if (irq_count > 3) vTaskDelay(1); // RULE isr_unsafe_call
     if (pin_isr) vTaskDelay(1); // RULE isr_unsafe_call
 }
