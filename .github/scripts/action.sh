@@ -63,10 +63,35 @@ while IFS=$' \t\r' read -r path || [ -n "$path" ]; do
 done <<< "$INPUT_PATHS"
 [ ${#paths[@]} -gt 0 ] || fail "paths is empty"
 
+new_token() {
+    local token=
+    if [ -r /dev/urandom ]; then
+        token=$(LC_ALL=C od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    fi
+    if [ -z "$token" ]; then
+        token=$(printf '%04d%04d%04d%04d' "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM")
+    fi
+    printf '%s\n' "$token"
+}
+
+# Engine output can contain a file name that looks like a workflow command
+run_engine() {
+    local token status=0
+    token=$(new_token)
+    printf '::stop-commands::%s\n' "$token"
+    if "$folder/$asset" "$@"; then
+        status=0
+    else
+        status=$?
+    fi
+    printf '\n::%s::\n' "$token"
+    return "$status"
+}
+
 status=0
 if [ -n "$INPUT_SARIF_FILE" ]; then
     mkdir -p "$(dirname "$INPUT_SARIF_FILE")"
-    "$folder/$asset" "${options[@]}" --format sarif --output "$INPUT_SARIF_FILE" -- "${paths[@]}" || status=$?
+    run_engine "${options[@]}" --format sarif --output "$INPUT_SARIF_FILE" -- "${paths[@]}" || status=$?
     case $status in
         0|2) echo "sarif-file=$INPUT_SARIF_FILE" >> "$GITHUB_OUTPUT" ;;
     esac
@@ -75,7 +100,7 @@ fi
 case $status in
     0|2)
         status=0
-        "$folder/$asset" "${options[@]}" -- "${paths[@]}" || status=$?
+        run_engine "${options[@]}" -- "${paths[@]}" || status=$?
         ;;
 esac
 echo "exit-code=$status" >> "$GITHUB_OUTPUT"
