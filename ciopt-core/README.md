@@ -26,6 +26,10 @@ Unsaved changes are saved before the file is analyzed.
 | **Recursion problems** | No path that ends it, or the same work done repeatedly |
 | **Unreachable code** | Statements after `return`, `break`, `continue`, `goto`, `exit()` and endless loops |
 
+## Settings
+
+Put a `.ciopt.conf` file in your workspace folder, or beside the C file if no folder is open, to turn off rules or name your own interrupt handlers. See the [list of settings](https://github.com/asifahamed-ece/ciopt#configuration-file).
+
 ## Good to know
 
 - Results are estimates. Functions in other files are assumed to be `O(1)`, and loops hidden in macros are not seen. See [all limits](https://github.com/asifahamed-ece/ciopt#limits).

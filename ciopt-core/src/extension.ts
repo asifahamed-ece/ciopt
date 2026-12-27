@@ -76,7 +76,9 @@ function isCFile(document: vscode.TextDocument): boolean {
 /** Resolves with the JSON report. Exit code 2 means "findings", not failure. */
 export function runEngine(enginePath: string, filePath: string, signal?: AbortSignal): Promise<string> {
     return new Promise((resolve, reject) => {
-        const options = { encoding: 'utf8' as const, timeout: TIMEOUT_MS, maxBuffer: MAX_OUTPUT_BYTES, windowsHide: true, signal };
+        // The engine looks for .ciopt.conf in its current directory
+        const cwd = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(filePath))?.uri.fsPath ?? path.dirname(filePath);
+        const options = { cwd, encoding: 'utf8' as const, timeout: TIMEOUT_MS, maxBuffer: MAX_OUTPUT_BYTES, windowsHide: true, signal };
         cp.execFile(enginePath, ['analyze', '--format', 'json', '--', filePath], options, (error, stdout, stderr) => {
             if (!error || error.code === 2) {
                 resolve(stdout);

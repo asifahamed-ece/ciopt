@@ -29,6 +29,17 @@ suite('Analyze command', () => {
         assert.strictEqual(report.files[0].functions[0].anti_patterns[0].name, 'strcat_in_loop');
     });
 
+    test('settings are read from the folder of the file', async () => {
+        const settings = path.join(folder, '.ciopt.conf');
+        fs.writeFileSync(settings, 'disable = strcat_in_loop\n');
+        try {
+            const report = parseReport(await runEngine(engine, file));
+            assert.strictEqual(report.files[0].functions[0].anti_patterns.length, 0);
+        } finally {
+            fs.rmSync(settings);
+        }
+    });
+
     test('engine failures are errors', async () => {
         await assert.rejects(runEngine(engine, path.join(folder, 'missing.c')), /Cannot read/);
     });
