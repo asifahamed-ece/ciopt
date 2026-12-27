@@ -108,6 +108,8 @@ Every change is built and tested on Linux, macOS and Windows.
 
 ### Complexity
 
+A function strictly worse than `--threshold` is reported as a `complexity` finding.
+
 | Class | Typical cause |
 |---|---|
 | `O(1)` | No loops, or loops with a fixed number of passes |
@@ -185,20 +187,22 @@ A silenced finding is left out of the reports and does not affect the exit code.
 ## CLI Reference
 
 ```
-ciopt analyze [options] <path>
+ciopt analyze [options] <path>...
 ciopt version
 ciopt --help
 ```
 
-`<path>` is a C file or a directory. Directories are searched recursively for `.c` and `.h` files, skipping linked directories and folders such as `.git` and `build`.
+Each `<path>` is a C file or a directory. Give any number of them. A file reached more than once is analyzed once, and paths in reports stay as they were given. Directories are searched recursively for `.c` and `.h` files, skipping linked directories and folders such as `.git` and `build`. One unreadable path fails the run and names the path.
 
 | Option | Meaning |
 |---|---|
-| `--format`, `-f` | `terminal` (default), `html` or `json` |
+| `--format`, `-f` | `terminal` (default), `html`, `json` or `sarif` |
 | `--output`, `-o` | Write the report to this file. HTML defaults to `ciopt_report.html` |
 | `--verbose`, `-v` | Explain each result |
 | `--threshold` | Worst acceptable class, for example `"O(n)"`. Default `"O(n^2)"`. `O(n²)` works too |
 | `--config` | Read settings from this [configuration file](#configuration-file) |
+| `--baseline` | Hide the findings saved in this file |
+| `--write-baseline` | Save all findings to this file and exit with 0 |
 
 ### Configuration file
 
@@ -228,10 +232,37 @@ Lists are added to the defaults, and a key may be repeated. A mistake in the fil
 | Code | Meaning |
 |---|---|
 | `0` | Nothing critical, and nothing worse than the threshold |
-| `1` | Analysis failed: bad option or configuration file, unreadable path, no C files, or the report could not be written |
+| `1` | Analysis failed: bad option or configuration file, unreadable path, no C files, bad baseline file, or the report could not be written |
 | `2` | A function is worse than the threshold or has a critical pattern |
 
-A result of `Unknown` does not count as exceeding the threshold. Colours are only used in a terminal, and not when `NO_COLOR` is set.
+A result of `Unknown` does not count as exceeding the threshold. Colours are only used in a terminal, and not when `NO_COLOR` is set. `--write-baseline` exits with 0 after saving, even when findings are present.
+
+### Starting with an existing project
+
+An older codebase can have many findings from the start. Save them once so only new findings fail a check:
+
+```bash
+ciopt analyze src --write-baseline ciopt.baseline
+git add ciopt.baseline
+```
+
+`--write-baseline` writes every finding of this run to the file and exits with 0. Commit the file. After that, hide those findings with `--baseline`:
+
+```bash
+ciopt analyze src --baseline ciopt.baseline
+```
+
+Only findings that are not in the baseline are shown and counted for severity, totals and the exit code. Every report says how many findings were hidden.
+
+The baseline is plain text, sorted, with one finding for each line, so changes are easy to read in a diff. A fingerprint does not include the line number, line endings or spaces, so lines moving or indentation changing does not make a finding new. A renamed function is a new finding. Equal findings are counted: if a finding appears twice, the baseline hides two and a third is new. The paths in the file are relative to the baseline file and always use `/`. A complexity finding is saved with its class: a function that gets worse is new again, and one that gets better stays hidden.
+
+Update the baseline after fixing or accepting changes by using both options together:
+
+```bash
+ciopt analyze src --baseline ciopt.baseline --write-baseline ciopt.baseline
+```
+
+The old findings stay hidden in the report, while the new file holds every finding present now. A baseline that is missing or cannot be understood stops the run with exit code 1. The report, the baseline and the analyzed sources are not allowed to overwrite each other.
 
 ## Output Formats
 
@@ -241,13 +272,15 @@ A result of `Unknown` does not count as exceeding the threshold. Colours are onl
   <img src="src/CiOpt_HTML_Report.png" alt="HTML report listing each function with its complexity" width="75%" />
 </p>
 
-**JSON** contains everything CiOpt found (shortened here):
+**JSON** contains everything CiOpt found (shortened here). `hidden_by_baseline` is the number of findings hidden by the baseline, and each function has `exceeds_threshold`, true when its complexity is worse than the threshold. `Unknown` and a hidden complexity result are false.
 
 ```json
 {
   "tool": "CiOpt",
   "total_functions": 1,
   "worst_complexity": "O(n^2)",
+  "total_issues": 1,
+  "hidden_by_baseline": 0,
   "files": [
     {
       "path": "log.c",
@@ -263,6 +296,7 @@ A result of `Unknown` does not count as exceeding the threshold. Colours are onl
           "warnings": [],
           "anti_patterns": [{"name": "strcat_in_loop", "severity": "critical", "lineno": 7, "end_lineno": 7, "description": "...", "suggestion": "..."}],
           "dead_code": [],
+          "exceeds_threshold": false,
           "severity": "critical"
         }
       ]
@@ -270,6 +304,8 @@ A result of `Unknown` does not count as exceeding the threshold. Colours are onl
   ]
 }
 ```
+
+**SARIF** (`--format sarif`) is a SARIF 2.1.0 file for GitHub code scanning. It goes to standard output or to `--output`. There is one result for each named finding, each piece of unreachable code, and each function over the threshold (rule `complexity`). Critical findings are `error`, warnings are `warning`, and anything else is `note`; errors come before warnings and notes. Paths are relative to the current directory, percent-encoded and use `%SRCROOT%`; a file outside the current directory gets an absolute `file://` URI. The call path is part of the message, and `partialFingerprints` holds the baseline fingerprint. Parse errors are notifications of the run, not results. Findings silenced by `ciopt-ignore` or hidden by the baseline do not appear. An empty result is still a valid file. The number of findings hidden by the baseline is in the run and invocation properties.
 
 ## Use in CI
 

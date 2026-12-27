@@ -28,8 +28,6 @@ List each loop in a handler and whether its number of passes is fixed or grows w
 
 ## Making results easy to use
 
-- **SARIF output**, so findings appear in GitHub code scanning
-- **Baseline file**, so an existing project only sees new findings
 - **Problems in the VS Code editor**: underline the line itself, not only a separate report
 
 ## Analysis gaps

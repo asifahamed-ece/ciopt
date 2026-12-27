@@ -52,7 +52,7 @@ static void print_usage(FILE *out, const char *prog)
     fprintf(out, "  %s version\n", prog);
     fprintf(out, "  %s --help\n\n", prog);
     fprintf(out, "Options:\n");
-    fprintf(out, "  --format, -f    terminal|html|json   Output format (default: terminal)\n");
+    fprintf(out, "  --format, -f    terminal|html|json|sarif  Output format (default: terminal)\n");
     fprintf(out, "  --output, -o    FILE                 Output file path\n");
     fprintf(out, "  --verbose, -v                        Show detailed explanations\n");
     fprintf(out, "  --threshold     CLASS                Fail if any function is worse than this\n");

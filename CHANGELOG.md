@@ -8,6 +8,10 @@
 - `// ciopt-ignore: rule_name` silences a finding
 - Settings can be kept in `.ciopt.conf` or a file given with `--config`
 - JSON findings have `end_lineno`, and interrupt findings have `call_path`, the way from the handler to the call
+- `ciopt analyze` takes any number of files and directories; a file reached twice is analyzed once
+- `--format sarif` writes SARIF 2.1.0 for GitHub code scanning
+- `--write-baseline FILE` saves the findings of a run, and `--baseline FILE` hides them so an existing project only sees new findings. Equal findings are counted, and every report shows how many were hidden
+- JSON functions have `exceeds_threshold`, and JSON reports have `hidden_by_baseline`
 
 ### Changed
 
