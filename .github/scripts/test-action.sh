@@ -43,7 +43,7 @@ check() {
         echo "ok: $name"
     else
         echo "FAILED: $name (exit code $actual)"
-        cat log output calls
+        cat -v log output calls        # with \r and the like made visible
         failures=$((failures + 1))
     fi
 }

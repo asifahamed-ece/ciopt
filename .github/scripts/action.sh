@@ -70,10 +70,13 @@ if [ -n "$INPUT_THRESHOLD" ]; then options+=(--threshold "$INPUT_THRESHOLD"); fi
 if [ -n "$INPUT_CONFIG" ]; then options+=(--config "$INPUT_CONFIG"); fi
 if [ -n "$INPUT_BASELINE" ]; then options+=(--baseline "$INPUT_BASELINE"); fi
 
+# bash 3.2 on macOS does not trim \r with IFS
+return_character=$'\r'
+lines=${INPUT_PATHS//$return_character/}
 paths=()
-while IFS=$' \t\r' read -r path || [ -n "$path" ]; do
+while IFS=$' \t' read -r path || [ -n "$path" ]; do
     if [ -n "$path" ]; then paths+=("$path"); fi
-done <<< "$INPUT_PATHS"
+done <<< "$lines"
 [ ${#paths[@]} -gt 0 ] || fail "paths is empty"
 
 new_token() {
