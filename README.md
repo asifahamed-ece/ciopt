@@ -56,7 +56,7 @@ void build_line(char *out, const char **words, int count)
 
 ### VS Code
 
-Search for **CiOpt** in the Extensions panel, or [open it in the Marketplace](https://marketplace.visualstudio.com/items?itemName=asifahamed-ece.ciopt-core). Then right-click in a C file and choose **CiOpt-Core: Analyze This File**. See the [extension README](ciopt-core/README.md).
+Search for **CiOpt** in the Extensions panel, or [open it in the Marketplace](https://marketplace.visualstudio.com/items?itemName=asifahamed-ece.ciopt-core). Then right-click in a C file and choose **CiOpt-Core: Analyze This File**. Findings are underlined in the code and listed in the Problems panel; turn on `ciopt-core.analyzeOnSave` to update them on every save. See the [extension README](ciopt-core/README.md).
 
 <p align="center">
   <img src="ciopt-core/images/CiOpt_Warn_Suggestion.png" alt="CiOpt report in VS Code with the most serious functions first" width="75%" />
@@ -309,25 +309,58 @@ The old findings stay hidden in the report, while the new file holds every findi
 
 ## Use in CI
 
+### GitHub Actions
+
+The action downloads a released CiOpt program and checks it against the published checksums. This example also shows the findings under **Security > Code scanning** and on pull requests:
+
 ```yaml
-# .github/workflows/complexity.yml
-name: Code Complexity Check
+# .github/workflows/ciopt.yml
+name: CiOpt
 on: [push, pull_request]
 
 jobs:
-  complexity-check:
+  ciopt:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write    # only for the upload
     steps:
       - uses: actions/checkout@v7
-      - name: Build CiOpt
-        run: |
-          git clone --depth 1 https://github.com/asifahamed-ece/ciopt.git "$RUNNER_TEMP/ciopt"
-          make -C "$RUNNER_TEMP/ciopt"
-      - name: Check complexity
-        run: '"$RUNNER_TEMP/ciopt/ciopt" analyze src/ --threshold "O(n^2)"'
+      - uses: asifahamed-ece/ciopt@v0.4.0
+        id: ciopt
+        with:
+          paths: src
+          sarif-file: ciopt.sarif
+      - uses: github/codeql-action/upload-sarif@v4
+        if: always() && steps.ciopt.outputs.sarif-file
+        with:
+          sarif_file: ${{ steps.ciopt.outputs.sarif-file }}
 ```
 
-The step fails when CiOpt exits with 1 or 2.
+| Input | What it does |
+|---|---|
+| `paths` | Files and directories to analyze, one on each line (default: `.`). More than one needs CiOpt 0.4.0 |
+| `version` | CiOpt release to use, such as `0.4.0` (default: `latest`) |
+| `threshold` | Worst acceptable complexity |
+| `config` | Configuration file. Needs CiOpt 0.3.0 |
+| `baseline` | [Baseline file](#starting-with-an-existing-project) with findings to hide. Needs CiOpt 0.4.0 |
+| `sarif-file` | Also write a SARIF report to this file. Needs CiOpt 0.4.0 |
+| `fail-on-findings` | Fail when CiOpt exits with 2 (default: `true`). A failed analysis always fails |
+
+The outputs are `exit-code` and `sarif-file`.
+
+### pre-commit
+
+```yaml
+# .pre-commit-config.yaml
+repos:
+  - repo: https://github.com/asifahamed-ece/ciopt
+    rev: v0.4.0
+    hooks:
+      - id: ciopt
+```
+
+It checks the C files of each commit. CiOpt is built the first time, so gcc and make must be installed. Linux and macOS only.
 
 ## C API
 

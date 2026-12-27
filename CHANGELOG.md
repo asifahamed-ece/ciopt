@@ -12,6 +12,8 @@
 - `--format sarif` writes SARIF 2.1.0 for GitHub code scanning
 - `--write-baseline FILE` saves the findings of a run, and `--baseline FILE` hides them so an existing project only sees new findings. Equal findings are counted, and every report shows how many were hidden
 - JSON functions have `exceeds_threshold`, and JSON reports have `hidden_by_baseline`
+- VS Code underlines findings and lists them in the Problems panel. `ciopt-core.analyzeOnSave` updates them when you save
+- A GitHub Action that runs a released CiOpt, and a pre-commit hook
 
 ### Changed
 

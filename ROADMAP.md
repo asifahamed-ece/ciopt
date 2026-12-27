@@ -26,10 +26,6 @@ Report loops such as `while (!(USART1->SR & USART_SR_TXE));` that can hang forev
 
 List each loop in a handler and whether its number of passes is fixed or grows with the input.
 
-## Making results easy to use
-
-- **Problems in the VS Code editor**: underline the line itself, not only a separate report
-
 ## Analysis gaps
 
 - Follow calls across files; today a function in another file counts as `O(1)`
