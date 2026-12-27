@@ -3,7 +3,7 @@
 
 usage: run_cli.py path/to/ciopt
 """
-import json, os, subprocess, sys, tempfile, urllib.parse
+import json, os, re, subprocess, sys, tempfile, urllib.parse
 
 EXE = os.path.abspath(sys.argv[1])
 LINEAR = "int f(int*a,int n){int s=0;for(int i=0;i<n;i++)s+=a[i];return s;}\n"
@@ -406,8 +406,8 @@ with tempfile.TemporaryDirectory() as tmp:
             if not artifact.get("uri", "").startswith("file://"):
                 ok = ok and artifact.get("uriBaseId") == "%SRCROOT%"
             for value in result.get("partialFingerprints", {}).values():
-                ok = ok and isinstance(value, str) and len(value) == 16 and \
-                    all(c in "0123456789abcdef" for c in value)
+                ok = ok and isinstance(value, str) and \
+                    re.fullmatch(r"[0-9a-f]{16}:[1-9][0-9]*", value) is not None
         ok = ok and all(rule.get("id") in used for rule in rules)
         check(f"sarif: {name}", ok, f"rules={rules[:2]} results={results[:2]}")
 
@@ -488,6 +488,19 @@ with tempfile.TemporaryDirectory() as tmp:
           doc["runs"][0]["invocations"][0]["properties"]["hidden_by_baseline"] == 5)
     write("project/src/a b%.c", PROJECT)
 
+    # Equal findings are told apart, in the order of their lines
+    with tempfile.TemporaryDirectory() as folder:
+        line = "    for (int i = 0; i < n; i++) strcat(d, w[i]);\n"
+        with open(os.path.join(folder, "same.c"), "w") as f:
+            f.write("void f(char *d, char **w, int n) {\n" + line * 3 + "}\n")
+        _, doc = sarif_doc(["same.c"], cwd=folder)
+        found = [(x["locations"][0]["physicalLocation"]["region"]["startLine"],
+                  x["partialFingerprints"]["primaryLocationLineHash"].split(":"))
+                 for x in doc["runs"][0]["results"]]
+        check("sarif: equal findings have different fingerprints",
+              [(at, n) for at, (_, n) in found] == [(2, "1"), (3, "2"), (4, "3")] and
+              len({h for _, (h, _) in found}) == 1, found)
+
     # Fingerprints match the baseline and survive lines moving
     fp_src = write("fp/src.c", "char *gets(char *);\nvoid f(char *b){gets(b);}\n")
     fp_base = os.path.join(tmp, "fp.base")
@@ -501,7 +514,7 @@ with tempfile.TemporaryDirectory() as tmp:
     after_results = after["runs"][0]["results"]
     check("sarif: fingerprint matches baseline and lines move",
           len(before_results) == 1 and len(after_results) == 1 and
-          list(before_results[0]["partialFingerprints"].values()) == [baseline_fp] and
+          list(before_results[0]["partialFingerprints"].values()) == [baseline_fp + ":1"] and
           after_results[0]["partialFingerprints"] == before_results[0]["partialFingerprints"] and
           after_results[0]["locations"][0]["physicalLocation"]["region"]["startLine"] ==
           before_results[0]["locations"][0]["physicalLocation"]["region"]["startLine"] + 2,
@@ -511,7 +524,7 @@ with tempfile.TemporaryDirectory() as tmp:
     got, doc = sarif_doc([fp2_src, "--write-baseline", fp2_base], 0)
     written_fp = open(fp2_base, "rb").read().splitlines()[2].split(b" ", 1)[0].decode()
     check("sarif: fingerprint uses write-baseline directory",
-          list(doc["runs"][0]["results"][0]["partialFingerprints"].values()) == [written_fp],
+          list(doc["runs"][0]["results"][0]["partialFingerprints"].values()) == [written_fp + ":1"],
           (doc["runs"][0]["results"][0], written_fp))
 
     # Parse errors are invocation notifications, not results

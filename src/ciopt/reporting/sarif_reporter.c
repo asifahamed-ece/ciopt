@@ -49,6 +49,7 @@ typedef struct {
     size_t file_index;
     size_t order;
     size_t rule_index;
+    size_t occurrence;      /* 1 for the first of equal findings */
 } SarifResult;
 
 typedef struct {
@@ -202,7 +203,8 @@ static size_t _collect_results(const AnalysisReport *report, SarifResult *result
                 if (finding->hidden) continue;
                 if (strcmp(finding->rule, COMPLEXITY_RULE) == 0 && func->complexity_hidden)
                     continue;
-                results[count++] = (SarifResult){ finding, f, count, 0 };
+                results[count] = (SarifResult){ finding, f, count, 0, 1 };
+                count++;
             }
         }
     }
@@ -218,6 +220,24 @@ static int _compare_results(const void *a, const void *b)
     if (rx != ry) return rx < ry ? -1 : 1;
     if (x->order != y->order) return x->order < y->order ? -1 : 1;
     return 0;
+}
+
+static int _compare_fingerprints(const void *a, const void *b)
+{
+    const SarifResult *x = (const SarifResult *)a;
+    const SarifResult *y = (const SarifResult *)b;
+    uint64_t fx = x->finding->fingerprint, fy = y->finding->fingerprint;
+    if (fx != fy) return fx < fy ? -1 : 1;
+    return (x->order > y->order) - (x->order < y->order);
+}
+
+/* Equal findings need different fingerprints, or a reader takes them for one */
+static void _number_equal_results(SarifResult *results, size_t count)
+{
+    if (count > 1) qsort(results, count, sizeof(SarifResult), _compare_fingerprints);
+    for (size_t i = 1; i < count; i++)
+        if (results[i].finding->fingerprint == results[i - 1].finding->fingerprint)
+            results[i].occurrence = results[i - 1].occurrence + 1;
 }
 
 static size_t _find_rule(const SarifRule *rules, size_t count, const char *id)
@@ -320,8 +340,8 @@ static bool _render_result(StringBuilder *sb, const SarifResult *result,
     if (ok)
         ok = sb_appendf(sb, "},\n            \"region\": {\"startLine\": %d, \"endLine\": %d}\n"
                             "          }\n        }\n      ],\n"
-                            "      \"partialFingerprints\": {\"%s\": \"%016" PRIx64 "\"}\n    }",
-                       start, end, FINGERPRINT_KEY, finding->fingerprint) == 0;
+                            "      \"partialFingerprints\": {\"%s\": \"%016" PRIx64 ":%zu\"}\n    }",
+                       start, end, FINGERPRINT_KEY, finding->fingerprint, result->occurrence) == 0;
     free(message);
     return ok;
 }
@@ -342,17 +362,17 @@ static bool _render_top(StringBuilder *sb, const AnalysisReport *report,
         !json_escape(sb, version) ||
         !_append(sb, ",\n          \"informationUri\": \"" INFORMATION_URI "\",\n") ||
         !_render_rules(sb, rules, rule_count) ||
-        !sb_appendf(sb, "        }\n      },\n"
+        sb_appendf(sb, "        }\n      },\n"
                         "      \"invocations\": [\n        {\n"
                         "          \"executionSuccessful\": %s,\n"
                         "          \"toolExecutionNotifications\": [",
-                   success ? "true" : "false") == 0 ||
+                   success ? "true" : "false") != 0 ||
         !_render_notifications(sb, report) ||
-        !sb_appendf(sb, "],\n"
+        sb_appendf(sb, "],\n"
                         "          \"properties\": {\"hidden_by_baseline\": %d}\n"
                         "        }\n      ],\n"
                         "      \"properties\": {\"hidden_by_baseline\": %d},\n"
-                        "      \"results\": [", hidden, hidden) == 0)
+                        "      \"results\": [", hidden, hidden) != 0)
         return false;
 
     for (size_t i = 0; i < result_count; i++) {
@@ -384,6 +404,7 @@ char *render_sarif(AnalysisReport *report)
         if (!uris[f]) ok = false;
     }
     size_t result_count = ok ? _collect_results(report, results) : 0;
+    _number_equal_results(results, result_count);
     if (ok && result_count > 1)
         qsort(results, result_count, sizeof(SarifResult), _compare_results);
     size_t rule_count = ok ? _collect_rules(results, result_count, rules) : 0;
