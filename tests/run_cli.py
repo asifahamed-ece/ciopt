@@ -456,9 +456,9 @@ with tempfile.TemporaryDirectory() as tmp:
     outside = write("outside/out.c", "char *gets(char *);\nvoid f(char *b){gets(b);}\n")
     got, doc = sarif_doc(["../outside/out.c"], 2, cwd=os.path.join(tmp, "names"))
     artifact = doc["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]
-    absolute = os.path.abspath(outside).replace(os.sep, "/")
-    quoted_abs = urllib.parse.quote(absolute, safe="/")
-    expected_uri = "file://" + quoted_abs if absolute.startswith("/") else "file:///" + quoted_abs
+    drive, absolute = os.path.splitdrive(os.path.realpath(outside))     # macOS links /var
+    expected_uri = "file://" + ("/" + drive if drive else "") + \
+        urllib.parse.quote(absolute.replace(os.sep, "/"), safe="/")
     check("sarif: file outside current directory", artifact.get("uri") == expected_uri and
           "uriBaseId" not in artifact, artifact)
     # Backslashes never appear in URIs

@@ -141,9 +141,12 @@ static char *_make_uri(const char *filepath, bool *relative)
         ok = _append_encoded(sb, rel);
     } else if (ok) {
         const char *absolute = file ? file : filepath;
-        ok = _append(sb, "file://") &&
-             (absolute[0] == '/' || _append(sb, "/")) &&
-             _append_encoded(sb, absolute);
+        ok = _append(sb, "file://") && (absolute[0] == '/' || _append(sb, "/"));
+        if (ok && absolute[0] != '/' && absolute[0] && absolute[1] == ':') {    /* C: */
+            ok = _append_char(sb, absolute[0]) && _append_char(sb, ':');
+            absolute += 2;
+        }
+        ok = ok && _append_encoded(sb, absolute);
     }
 
     char *uri = NULL;
