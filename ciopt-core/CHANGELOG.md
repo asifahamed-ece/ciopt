@@ -4,6 +4,12 @@ All notable changes to the "ciopt-core" extension will be documented in this fil
 
 Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how to structure this file.
 
+## [0.2.1] - 2026-12-28
+
+### Changed
+
+- The extension is now listed as **CiOpt: Embedded C Checker**, with a description and tags that mention the interrupt and FreeRTOS checks. The command name is the same
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

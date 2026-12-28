@@ -15,7 +15,7 @@ inputs:
   threshold:
     description: Worst acceptable complexity, for example O(n). CiOpt uses O(n^2) if this is empty.
   config:
-    description: Configuration file. If empty, .ciopt.conf is used when it exists. Needs CiOpt 0.3.0.
+    description: Configuration file. If empty, .ciopt.conf is used when it exists. Needs CiOpt 0.4.0.
   baseline:
     description: Baseline file with findings to hide. Needs CiOpt 0.4.0.
   sarif-file:

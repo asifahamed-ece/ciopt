@@ -23,7 +23,7 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-CiOpt reads C source files and estimates the Big-O time complexity of every function. It also points out a few costly or unsafe patterns and unreachable code. It does not compile or run your code, so it needs no build setup or include paths.
+CiOpt reads C source files and finds mistakes that are easy to make in embedded C: calls that are not allowed in an interrupt, FreeRTOS tasks that return, and loops that wait for a variable without `volatile`. It also estimates the Big-O time complexity of every function, and points out slow or unsafe patterns and unreachable code. It is made for people learning embedded C, and works on any C code. It does not compile or run your code, so it needs no build setup or include paths.
 
 Use it in the terminal, in VS Code, in CI, or from your own C program.
 
@@ -350,7 +350,7 @@ jobs:
 | `paths` | Files and directories to analyze, one on each line (default: `.`). More than one needs CiOpt 0.4.0 |
 | `version` | CiOpt release to use, such as `0.4.0` (default: `latest`) |
 | `threshold` | Worst acceptable complexity |
-| `config` | Configuration file. Needs CiOpt 0.3.0 |
+| `config` | Configuration file. Needs CiOpt 0.4.0 |
 | `baseline` | [Baseline file](#starting-with-an-existing-project) with findings to hide. Needs CiOpt 0.4.0 |
 | `sarif-file` | Also write a SARIF report to this file. Needs CiOpt 0.4.0 |
 | `fail-on-findings` | Fail when CiOpt exits with 2 (default: `true`). A failed analysis always fails |

@@ -1,8 +1,8 @@
 {
   "name": "ciopt-core",
-  "displayName": "CiOpt: C Complexity Analyzer",
-  "description": "Static analysis for C: see the Big-O complexity of every function, slow string and realloc loops, and unreachable code. Nothing is compiled or run.",
-  "version": "0.2.0",
+  "displayName": "CiOpt: Embedded C Checker",
+  "description": "Finds interrupt and FreeRTOS mistakes, slow code and unreachable code in C, and shows the Big-O of every function. Made for people learning embedded C.",
+  "version": "0.2.1",
   "publisher": "asifahamed-ece",
   "engines": {
     "vscode": "^1.125.0"
@@ -29,7 +29,15 @@
     "unreachable code",
     "recursion",
     "embedded c",
-    "firmware"
+    "embedded",
+    "firmware",
+    "freertos",
+    "rtos",
+    "interrupt",
+    "isr",
+    "volatile",
+    "esp32",
+    "stm32"
   ],
   "activationEvents": [
     "onLanguage:c",
