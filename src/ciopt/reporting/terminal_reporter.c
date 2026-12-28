@@ -114,7 +114,8 @@ static bool _has_suggestions(const AnalysisReport *report)
         for (size_t i = 0; i < report->files[f]->functions_count; i++) {
             const FunctionReport *func = report->files[f]->functions[i];
             if ((func->patterns && func->patterns->count > 0) ||
-                (func->complexity && func->complexity->warnings_count > 0))
+                (func->complexity && !func->complexity_hidden &&
+                 func->complexity->warnings_count > 0))
                 return true;
         }
     }
@@ -150,6 +151,9 @@ bool render_terminal(AnalysisReport *report, bool verbose, const char *output_pa
             _severity_color(_worst_severity(report)),
             complexity_class_to_string(analysis_worst_complexity(report)));
     _emit(out, color, "  Total issues       : %d\n", analysis_total_issues(report));
+    int hidden = analysis_hidden_findings(report);
+    if (hidden > 0)
+        _emit(out, color, "  Hidden by baseline : %d\n", hidden);
     _emit(out, color, "  Analysis time      : %.1f ms\n", report->analysis_duration_ms);
     _emit(out, color, ANSI_BOLD ANSI_CYAN "---------------------------------------------------------------" ANSI_RESET "\n\n");
 
@@ -188,6 +192,7 @@ bool render_terminal(AnalysisReport *report, bool verbose, const char *output_pa
                 }
 
                 /* Show warnings */
+                if (!func->complexity_hidden)
                 for (size_t w = 0; w < func->complexity->warnings_count; w++) {
                     _emit(out, color, "    " ANSI_YELLOW "[!] Warning: %s" ANSI_RESET "\n",
                             func->complexity->warnings[w]);
@@ -200,6 +205,8 @@ bool render_terminal(AnalysisReport *report, bool verbose, const char *output_pa
                     AntiPattern *ap = &func->patterns->anti_patterns[p];
                     _emit(out, color, "    " ANSI_RED "[!] Anti-Pattern: %s" ANSI_RESET " (L%d): %s\n",
                             ap->name, ap->lineno, ap->description);
+                    if (ap->call_path)
+                        _emit(out, color, "        Call path: %s\n", ap->call_path);
                     _emit(out, color, "        Suggestion: %s\n", ap->suggestion);
                 }
             }
@@ -231,7 +238,7 @@ bool render_terminal(AnalysisReport *report, bool verbose, const char *output_pa
                                 func->patterns->anti_patterns[p].suggestion);
                     }
                 }
-                if (func->complexity) {
+                if (func->complexity && !func->complexity_hidden) {
                     for (size_t w = 0; w < func->complexity->warnings_count; w++) {
                         _emit(out, color, "  " ANSI_YELLOW "-" ANSI_RESET " %s:%s: %s\n",
                                 fr->filepath, func->name,

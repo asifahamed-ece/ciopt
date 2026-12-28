@@ -56,6 +56,7 @@ typedef enum {
     CIOPT_NODE_SIZEOF,
     CIOPT_NODE_CAST,
     CIOPT_NODE_COMMA,           /* a, b; also initializer lists */
+    CIOPT_NODE_ASM,             /* inline assembly; its operands are not kept */
 
     /* Declarations */
     CIOPT_NODE_ARRAY_DECL,
@@ -76,6 +77,14 @@ typedef struct {
     size_t capacity;
 } CioptNodeList;
 
+/* The body and the parameters have no comments and are on one line. */
+typedef struct {
+    char *name;
+    char *params;       /* the text between the parentheses, or NULL without them */
+    char *body;
+    int lineno;
+} CioptMacro;
+
 /* AST node */
 struct CioptNode {
     CioptNodeType type;
@@ -92,23 +101,37 @@ struct CioptNode {
 
     union {
         struct {
+            CioptNodeList stmts;     /* first, so that block.stmts is the same */
+            CioptMacro *macros;      /* by name, then by line */
+            size_t macros_count;
+        } program;
+
+        struct {
             char *name;
             CioptNode *body;
             CioptNode *params;   /* parameter list */
             CioptNode *return_type;
             bool has_syntax_error;   /* some of the body was not understood */
+            bool is_static;
+            bool is_isr;             /* ISR(...) or an interrupt attribute */
+            bool is_noreturn;
         } func_def;
 
         struct {
             char *name;
             CioptNode *body;
             CioptNode *params;
+            bool is_noreturn;
         } func_decl;
 
         struct {
             char *name;
             CioptNode *type;
             CioptNode *init;
+            bool is_static;
+            bool is_extern;
+            bool is_volatile;        /* the object itself, not what it points to */
+            bool is_plain_number;    /* a known arithmetic type that hides no qualifier; no pointer or array */
         } var_decl;
 
         struct {
@@ -124,6 +147,7 @@ struct CioptNode {
             CioptNode *condition;
             CioptNode *then_body;
             CioptNode *else_body;
+            bool then_is_off;    /* #if NAME, where this file defines NAME as 0 */
         } if_stmt;
 
         struct {
@@ -189,6 +213,7 @@ struct CioptNode {
 
         struct {
             long long value;
+            bool is_exact;           /* false when value only stands in for a constant */
         } int_literal;
 
         struct {
@@ -247,6 +272,9 @@ int ciopt_node_list_add(CioptNodeList *list, CioptNode *node);
  * All analyzers walk the tree through this, so no node type is overlooked. */
 typedef void (*CioptVisitor)(CioptNode *child, void *ctx);
 void ciopt_node_visit_children(const CioptNode *node, CioptVisitor visit, void *ctx);
+
+/* The last macro of that name in the program, or NULL. */
+const CioptMacro *ciopt_find_macro(const CioptNode *program, const char *name);
 
 /* Free an AST node, all its children and all its strings. */
 void ciopt_node_free(CioptNode *node);

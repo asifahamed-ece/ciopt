@@ -16,6 +16,14 @@ extern "C" {
  * Returns AnalysisReport with complete results. Caller must free with analysis_report_free(). */
 AnalysisReport *ciopt_analyze(const char *path, AnalysisConfig *config);
 
+/* Analyze several files and directories into one report. A file reached more
+ * than once is analyzed once, under the first name.
+ * If a path cannot be read or holds no C files, returns NULL and writes a
+ * message that names it to error. */
+AnalysisReport *ciopt_analyze_paths(const char *const *paths, size_t count,
+                                    AnalysisConfig *config,
+                                    char *error, size_t error_size);
+
 /* Analyze C source code from a string.
  * Useful for testing or analyzing code snippets.
  * filename is used for error messages (can be NULL). */

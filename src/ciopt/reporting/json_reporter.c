@@ -23,43 +23,51 @@ static size_t _utf8_length(const unsigned char *p)
     return len;
 }
 
-static void _escape_json(StringBuilder *sb, const char *str)
+static bool _append(StringBuilder *sb, const char *text)
 {
-    if (!str) {
-        sb_append(sb, "null");
-        return;
-    }
+    return sb_append(sb, text) == 0;
+}
 
-    sb_append_char(sb, '"');
+static bool _append_char(StringBuilder *sb, char ch)
+{
+    return sb_append_char(sb, ch) == 0;
+}
+
+/* Append str as a JSON string value. A NULL string becomes null. Returns false
+ * on allocation failure. */
+bool json_escape(StringBuilder *sb, const char *str)
+{
+    if (!str) return _append(sb, "null");
+
+    bool ok = _append_char(sb, '"');
     const unsigned char *p = (const unsigned char *)str;
-    while (*p) {
+    while (ok && *p) {
         if (*p == '"' || *p == '\\') {
-            sb_append_char(sb, '\\');
-            sb_append_char(sb, (char)*p++);
+            ok = _append_char(sb, '\\') && _append_char(sb, (char)*p++);
         } else if (*p < 0x20 || *p == 0x7F) {
             char buf[8];
             snprintf(buf, sizeof(buf), "\\u%04x", *p++);
-            sb_append(sb, buf);
+            ok = _append(sb, buf);
         } else {
             size_t len = _utf8_length(p);
             if (len == 0) {
-                sb_append(sb, "\\ufffd");
+                ok = _append(sb, "\\ufffd");
                 p++;
             } else {
-                while (len--) sb_append_char(sb, (char)*p++);
+                while (ok && len--) ok = _append_char(sb, (char)*p++);
             }
         }
     }
-    sb_append_char(sb, '"');
+    return ok && _append_char(sb, '"');
 }
 
-/* Append `"key": "escaped value"` followed by `tail`. */
-static void _json_string(StringBuilder *sb, const char *key, const char *value,
-                         const char *tail)
+/* Append `"key": escaped value` followed by `tail`. */
+bool json_member(StringBuilder *sb, const char *key, const char *value,
+                 const char *tail)
 {
-    sb_appendf(sb, "\"%s\": ", key);
-    _escape_json(sb, value);
-    sb_append(sb, tail);
+    return sb_appendf(sb, "\"%s\": ", key) == 0 &&
+           json_escape(sb, value) &&
+           _append(sb, tail);
 }
 
 static const char *_severity_name(Severity severity)
@@ -71,11 +79,12 @@ static const char *_severity_name(Severity severity)
     }
 }
 
-static void _render_function(StringBuilder *sb, const FunctionReport *func)
+static void _render_function(StringBuilder *sb, const FunctionReport *func,
+                             ComplexityClass threshold)
 {
     const char *in = "          ";
     sb_append(sb, "        {\n");
-    sb_append(sb, in); _json_string(sb, "name", func->name, ",\n");
+    sb_append(sb, in); json_member(sb, "name", func->name, ",\n");
     sb_appendf(sb, "%s\"lineno\": %d,\n", in, func->lineno);
     sb_appendf(sb, "%s\"end_lineno\": %d,\n", in, func->end_lineno);
     sb_appendf(sb, "%s\"line_count\": %d,\n", in, func->line_count);
@@ -83,7 +92,7 @@ static void _render_function(StringBuilder *sb, const FunctionReport *func)
     if (func->complexity) {
         const ComplexityResult *c = func->complexity;
         sb_append(sb, in);
-        _json_string(sb, "complexity",
+        json_member(sb, "complexity",
                      complexity_class_to_string(c->estimated_complexity), ",\n");
         sb_appendf(sb, "%s\"confidence\": %.2f,\n", in, c->confidence);
 
@@ -91,17 +100,19 @@ static void _render_function(StringBuilder *sb, const FunctionReport *func)
         for (size_t e = 0; e < c->explanations_count; e++) {
             const ComplexityExplanation *exp = &c->explanations[e];
             sb_append(sb, e ? ",\n            {" : "\n            {");
-            _json_string(sb, "source", exp->source, ", ");
-            _json_string(sb, "complexity", complexity_class_to_string(exp->complexity), ", ");
+            json_member(sb, "source", exp->source, ", ");
+            json_member(sb, "complexity", complexity_class_to_string(exp->complexity), ", ");
             sb_appendf(sb, "\"lineno\": %d, ", exp->lineno);
-            _json_string(sb, "description", exp->description, "}");
+            json_member(sb, "description", exp->description, "}");
         }
         sb_append(sb, "],\n");
 
         sb_appendf(sb, "%s\"warnings\": [", in);
-        for (size_t w = 0; w < c->warnings_count; w++) {
-            if (w) sb_append(sb, ", ");
-            _escape_json(sb, c->warnings[w]);
+        if (!func->complexity_hidden) {
+            for (size_t w = 0; w < c->warnings_count; w++) {
+                if (w) sb_append(sb, ", ");
+                json_escape(sb, c->warnings[w]);
+            }
         }
         sb_append(sb, "],\n");
     }
@@ -110,13 +121,14 @@ static void _render_function(StringBuilder *sb, const FunctionReport *func)
     for (size_t i = 0; func->patterns && i < func->patterns->count; i++) {
         const AntiPattern *ap = &func->patterns->anti_patterns[i];
         sb_append(sb, i ? ",\n            {" : "\n            {");
-        _json_string(sb, "name", ap->name, ", ");
-        _json_string(sb, "severity",
+        json_member(sb, "name", ap->name, ", ");
+        json_member(sb, "severity",
                      ap->severity == PATTERN_CRITICAL ? "critical" :
                      ap->severity == PATTERN_WARNING ? "warning" : "info", ", ");
-        sb_appendf(sb, "\"lineno\": %d, ", ap->lineno);
-        _json_string(sb, "description", ap->description, ", ");
-        _json_string(sb, "suggestion", ap->suggestion, "}");
+        sb_appendf(sb, "\"lineno\": %d, \"end_lineno\": %d, ", ap->lineno, ap->end_lineno);
+        if (ap->call_path) json_member(sb, "call_path", ap->call_path, ", ");
+        json_member(sb, "description", ap->description, ", ");
+        json_member(sb, "suggestion", ap->suggestion, "}");
     }
     sb_append(sb, "],\n");
 
@@ -124,14 +136,16 @@ static void _render_function(StringBuilder *sb, const FunctionReport *func)
     for (size_t i = 0; func->dead_code && i < func->dead_code->count; i++) {
         const DeadCodeItem *dc = &func->dead_code->items[i];
         sb_append(sb, i ? ",\n            {" : "\n            {");
-        _json_string(sb, "kind", dc->kind, ", ");
+        json_member(sb, "kind", dc->kind, ", ");
         sb_appendf(sb, "\"lineno\": %d, \"end_lineno\": %d, ", dc->lineno, dc->end_lineno);
-        _json_string(sb, "description", dc->description, ", ");
-        _json_string(sb, "suggestion", dc->suggestion, "}");
+        json_member(sb, "description", dc->description, ", ");
+        json_member(sb, "suggestion", dc->suggestion, "}");
     }
     sb_append(sb, "],\n");
 
-    sb_append(sb, in); _json_string(sb, "severity", _severity_name(func->severity), "\n");
+    sb_appendf(sb, "%s\"exceeds_threshold\": %s,\n", in,
+               function_exceeds_threshold(func, threshold) ? "true" : "false");
+    sb_append(sb, in); json_member(sb, "severity", _severity_name(func->severity), "\n");
     sb_append(sb, "        }");
 }
 
@@ -152,23 +166,24 @@ char *render_json(AnalysisReport *report)
     sb_appendf(sb, "  \"worst_complexity\": \"%s\",\n",
                complexity_class_to_string(analysis_worst_complexity(report)));
     sb_appendf(sb, "  \"total_issues\": %d,\n", analysis_total_issues(report));
+    sb_appendf(sb, "  \"hidden_by_baseline\": %d,\n", analysis_hidden_findings(report));
     sb_append(sb, "  \"files\": [\n");
 
     for (size_t f = 0; f < report->files_count; f++) {
         const FileReport *fr = report->files[f];
         sb_append(sb, f ? ",\n    {\n      " : "    {\n      ");
-        _json_string(sb, "path", fr->filepath, ",\n");
+        json_member(sb, "path", fr->filepath, ",\n");
         sb_appendf(sb, "      \"line_count\": %d,\n", fr->line_count);
 
         sb_append(sb, "      \"parse_errors\": [");
         for (size_t e = 0; e < fr->parse_errors_count; e++) {
             if (e) sb_append(sb, ", ");
-            _escape_json(sb, fr->parse_errors[e]);
+            json_escape(sb, fr->parse_errors[e]);
         }
         sb_append(sb, "],\n      \"functions\": [\n");
         for (size_t i = 0; i < fr->functions_count; i++) {
             if (i) sb_append(sb, ",\n");
-            _render_function(sb, fr->functions[i]);
+            _render_function(sb, fr->functions[i], report->complexity_threshold);
         }
         sb_append(sb, "\n      ]\n    }");
     }

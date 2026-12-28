@@ -11,6 +11,7 @@ CiOpt-Core shows the Big-O complexity of every function in a C file, along with 
 1. Open a `.c` or `.h` file.
 2. Right-click in the editor and choose **CiOpt-Core: Analyze This File**.
 3. The report opens beside your code, with the most serious functions first. Open **Why** to see the reasons for a result.
+4. Findings are also underlined in the code and listed in the **Problems** panel, with the name of the rule.
 
 Unsaved changes are saved before the file is analyzed.
 
@@ -23,11 +24,24 @@ Unsaved changes are saved before the file is analyzed.
 | **Complexity** | From `O(1)` to `O(n!)` for each function, with a confidence value. `Unknown` when it cannot be worked out |
 | **Slow patterns** | `strcat` in loops, `strlen` in loop conditions, `realloc` on every pass |
 | **Unsafe calls** | `gets()`, which can write past the end of a buffer |
+| **Interrupt and FreeRTOS mistakes** | Calls that are not allowed or too slow in an interrupt handler, waiting inside a critical section, and tasks that can return |
 | **Recursion problems** | No path that ends it, or the same work done repeatedly |
 | **Unreachable code** | Statements after `return`, `break`, `continue`, `goto`, `exit()` and endless loops |
 
+## Settings
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `ciopt-core.analyzeOnSave` | `false` | Analyze `.c` and `.h` files when you save them, and update the underlines without opening the report. If this fails, the reason is in the **CiOpt-Core** output channel |
+
+Underlines go away when you close the file. To silence a finding, write `// ciopt-ignore: rule_name` on its line. A complexity result cannot be silenced by a comment; change `threshold` in `.ciopt.conf` instead.
+
+Put a `.ciopt.conf` file in your workspace folder, or beside the C file if no folder is open, to turn off rules, change the complexity threshold or name your own interrupt handlers. See the [list of settings](https://github.com/asifahamed-ece/ciopt#configuration-file).
+
 ## Good to know
 
+- A function is underlined for its complexity when it exceeds the complexity threshold: `O(n^3)` or worse by default. The report shows every function.
+- It also works in folders you have not marked as trusted, since your code is only read.
 - Results are estimates. Functions in other files are assumed to be `O(1)`, and loops hidden in macros are not seen. See [all limits](https://github.com/asifahamed-ece/ciopt#limits).
 - C++ is not supported.
 - To check a whole folder, or to use CiOpt in CI, get the [command-line version](https://github.com/asifahamed-ece/ciopt).

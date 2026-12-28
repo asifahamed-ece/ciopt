@@ -1,0 +1,1 @@
+void step12(void) { vTaskDelay(1); }   // RULE isr_unsafe_call: EXTI0_IRQHandler (it.c) -> ... -> step4 (s4.c) -> step5 (s5.c) -> step6 (s6.c) -> step7 (s7.c) -> step8 (s8.c) -> step9 (s9.c) -> step10 (s10.c) -> step11 (s11.c) -> step12 (s12.c) -> vTaskDelay

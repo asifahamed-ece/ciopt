@@ -8,43 +8,33 @@ Big-O is rarely what breaks C code. The goal is to make CiOpt a **zero-setup che
 
 ## Next: interrupt and RTOS checks
 
-### 1. Unsafe calls inside interrupts
+The `isr_` rules, `task_returns` and `missing_volatile` look at all files of a run together (see [the design notes](docs/design/0.5-calls-across-files.md)). `blocking_in_critical` looks at one file at a time. Still open:
 
-Report calls that block, allocate or are not allowed in an interrupt handler, even when a helper function hides them:
+### 1. The other rules across files
 
-```
-HAL_UART_RxCpltCallback -> log_byte -> HAL_Delay
-```
+- `blocking_in_critical`: a call that blocks in another file
+- `isr_mutex`: a mutex that another file creates
+- Complexity: a function in another file counts as `O(1)`
+- VS Code analyzes only the open file, so it does not see calls into other files
 
-- Find handlers by name: `*_IRQHandler`, `HAL_*Callback`, ESP-IDF handlers registered with `gpio_isr_handler_add` or `esp_intr_alloc`
-- Flag `HAL_Delay`, `printf`, `malloc`, `free`, and FreeRTOS calls that need their `FromISR` version
-- Show the full call path
+### 2. Interrupt priorities
 
-CiOpt already follows calls within one file. Following them across files is needed for real projects.
+On Cortex-M, a handler that calls a `FromISR` function must not have a more urgent priority than `configMAX_SYSCALL_INTERRUPT_PRIORITY`. Compare the priorities given to `HAL_NVIC_SetPriority` or `NVIC_SetPriority` with `FreeRTOSConfig.h`. The setting is in another file, so this uses the links between files.
 
-### 2. Missing `volatile`
+### 3. More about missing `volatile`
 
-Report variables that an interrupt handler writes and other code reads, or the other way round, when they are not `volatile` or atomic.
+`missing_volatile` reports loops that wait for a number an interrupt writes. Still open: structs and arrays, project typedefs, and variables that the interrupt reads and other code writes.
 
-### 3. Hardware waits without a timeout
+### 4. Hardware waits without a timeout
 
-Report loops such as `while (!(USART1->SR & USART_SR_TXE));` that can hang forever. CiOpt already recognizes waiting loops, so this mostly needs a rule for "has no way out". Report it as information, not as an error: some of these waits are intended.
+Loops such as `while (!(USART1->SR & USART_SR_TXE));` that can hang forever. A rule named `endless_wait` was tried and left out: outside interrupts these waits are nearly always intended, and inside interrupts there were too few to judge. See [the design notes](docs/design/0.6-shared-data-and-waits.md).
 
-### 4. Loops inside interrupts
+### 5. Loops inside interrupts
 
 List each loop in a handler and whether its number of passes is fixed or grows with the input.
 
-## Making results easy to use
-
-- **SARIF output**, so findings appear in GitHub code scanning
-- **Silencing one finding** with a comment, for example `// ciopt-ignore: isr-blocking-call`
-- **Baseline file**, so an existing project only sees new findings
-- **Problems in the VS Code editor**: underline the line itself, not only a separate report
-- **Configuration file** for thresholds, excluded folders and extra handler names
-
 ## Analysis gaps
 
-- Follow calls across files; today a function in another file counts as `O(1)`
 - Loops hidden in macros, such as `list_for_each`
 - Loops built from `goto`, now reported as `Unknown`
 - Detectors that were once described but never written: unsafe `strcpy`/`sprintf`, missing `NULL` check after `malloc`, `malloc` in loops, unused variables

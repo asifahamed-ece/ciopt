@@ -2,7 +2,7 @@
   "name": "ciopt-core",
   "displayName": "CiOpt: C Complexity Analyzer",
   "description": "Static analysis for C: see the Big-O complexity of every function, slow string and realloc loops, and unreachable code. Nothing is compiled or run.",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "publisher": "asifahamed-ece",
   "engines": {
     "vscode": "^1.125.0"
@@ -31,14 +31,33 @@
     "embedded c",
     "firmware"
   ],
-  "activationEvents": [],
+  "activationEvents": [
+    "onLanguage:c",
+    "onLanguage:cpp"
+  ],
   "main": "./out/extension.js",
   "icon": "images/CiOpt_Logo1.png",
   "repository": {
     "type": "git",
     "url": "https://github.com/asifahamed-ece/ciopt.git"
   },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    }
+  },
   "contributes": {
+    "configuration": {
+      "title": "CiOpt-Core",
+      "properties": {
+        "ciopt-core.analyzeOnSave": {
+          "type": "boolean",
+          "default": false,
+          "scope": "resource",
+          "markdownDescription": "Analyze `.c` and `.h` files when they are saved and underline the findings. The report does not open."
+        }
+      }
+    },
     "commands": [
       {
         "command": "ciopt-core.analyze",

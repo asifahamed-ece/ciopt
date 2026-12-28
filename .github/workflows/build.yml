@@ -18,6 +18,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: make -j4 test-debug
+      - name: Test the pre-commit hook
+        run: .github/scripts/pre-commit.sh examples/simple_loops.c
 
   build:
     strategy:
@@ -67,9 +69,55 @@ jobs:
           name: ciopt-${{ matrix.target }}
           path: dist/
 
+  # Runs action.yml with the program built above instead of a released one
+  action:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: linux-x64 }
+          - { os: macos-latest, target: darwin-arm64 }
+          - { os: windows-latest, target: win32-x64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test the script
+        run: bash .github/scripts/test-action.sh
+      - uses: actions/download-artifact@v8
+        with:
+          name: ciopt-${{ matrix.target }}
+          path: releases/latest/download
+      - name: Prepare a local release
+        run: |
+          here=$PWD
+          if [ "$RUNNER_OS" = Windows ]; then here=/$(cygpath -m "$here"); fi
+          echo "CIOPT_RELEASES=file://$here/releases" >> "$GITHUB_ENV"
+          cd releases/latest/download
+          if command -v sha256sum; then sha256sum ciopt-*; else shasum -a 256 ciopt-*; fi > ../SHA256SUMS
+          mv ../SHA256SUMS .
+      - id: ciopt
+        uses: ./
+        with:
+          paths: |
+            examples/simple_loops.c
+            examples/recursive_functions.c
+          sarif-file: ciopt.sarif
+          fail-on-findings: false
+      - name: Check the outputs
+        run: |
+          test "$EXIT_CODE" = 2
+          grep -q '"2.1.0"' "$SARIF_FILE"
+        env:
+          EXIT_CODE: ${{ steps.ciopt.outputs.exit-code }}
+          SARIF_FILE: ${{ steps.ciopt.outputs.sarif-file }}
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [sanitizers, build]
+    needs: [sanitizers, build, action]
     runs-on: ubuntu-latest
     permissions:
       contents: write

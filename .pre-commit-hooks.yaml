@@ -1,0 +1,8 @@
+# pre-commit has no language for C programs built with make, so a script builds
+# CiOpt the first time. gcc and make must be installed.
+- id: ciopt
+  name: ciopt
+  description: Find slow and unsafe C code. Builds CiOpt on first use; Linux and macOS only; needs gcc and make.
+  entry: .github/scripts/pre-commit.sh
+  language: script
+  types_or: [c]     # .c and .h files
