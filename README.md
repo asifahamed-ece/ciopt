@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="https://github.com/asifahamed-ece/ciopt/actions/workflows/build.yml"><img src="https://github.com/asifahamed-ece/ciopt/actions/workflows/build.yml/badge.svg?branch=main" alt="Build status" /></a>
-  <img src="https://img.shields.io/badge/version-0.2.0-blue" alt="Version 0.2.0" />
+  <img src="https://img.shields.io/badge/version-0.4.0-blue" alt="Version 0.4.0" />
   <a href="https://marketplace.visualstudio.com/items?itemName=asifahamed-ece.ciopt-core"><img src="https://img.shields.io/badge/VS%20Code-Extension-007ACC" alt="VS Code extension" /></a>
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-0078D6" alt="Linux, macOS and Windows" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT license" /></a>

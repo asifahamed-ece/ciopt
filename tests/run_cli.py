@@ -367,7 +367,7 @@ with tempfile.TemporaryDirectory() as tmp:
         driver = run_obj.get("tool", {}).get("driver", {})
         rules = driver.get("rules", [])
         results = run_obj.get("results", [])
-        ok = ok and driver.get("name") == "CiOpt" and driver.get("version") == "0.2.0" and \
+        ok = ok and driver.get("name") == "CiOpt" and driver.get("version") == "0.4.0" and \
             isinstance(driver.get("informationUri"), str) and driver["informationUri"] and \
             isinstance(rules, list) and isinstance(results, list)
         if want_results is not None:

@@ -4,10 +4,12 @@ All notable changes to the "ciopt-core" extension will be documented in this fil
 
 Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how to structure this file.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-28
 
 ### Added
 
+- Checks for interrupt handlers and FreeRTOS tasks: calls that are unsafe or slow in an interrupt, waiting inside a critical section, tasks that return, and loops that wait for a variable without `volatile`
+- `// ciopt-ignore: rule_name` silences a finding
 - Findings are underlined in the code and listed in the Problems panel, with the rule name, the suggestion and the call path
 - Setting `ciopt-core.analyzeOnSave`, off by default, analyzes C files when they are saved, without opening the report
 - Settings for the analysis are read from `.ciopt.conf` in the workspace folder, or beside the file if no folder is open

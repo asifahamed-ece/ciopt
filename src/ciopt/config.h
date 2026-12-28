@@ -12,7 +12,7 @@ extern "C" {
  * Configuration types and enums for CiOpt analysis.
  *============================================================================*/
 
-#define CIOPT_VERSION "0.2.0"
+#define CIOPT_VERSION "0.4.0"
 
 /* Severity levels for analysis findings */
 typedef enum {
